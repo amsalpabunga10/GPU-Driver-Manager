@@ -26,6 +26,8 @@ import com.gpudm.ui.AnalyzerScreen
 import com.gpudm.ui.AnalyzerViewModel
 import com.gpudm.ui.DashboardScreen
 import com.gpudm.ui.DashboardViewModel
+import com.gpudm.ui.PerGameScreen
+import com.gpudm.ui.PerGameViewModel
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -36,12 +38,18 @@ class MainActivity : ComponentActivity() {
                     var tab by rememberSaveable { mutableIntStateOf(0) }
                     val dash = viewModel<DashboardViewModel>()
                     val ana = viewModel<AnalyzerViewModel>()
+                    val pg = viewModel<PerGameViewModel>()
                     Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars)) {
                         TabRow(selectedTabIndex = tab) {
                             Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Dasbor") })
-                            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Analisis driver") })
+                            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Analisis") })
+                            Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text("Per game") })
                         }
-                        if (tab == 0) DashboardScreen(dash) else AnalyzerScreen(ana)
+                        when (tab) {
+                            0 -> DashboardScreen(dash)
+                            1 -> AnalyzerScreen(ana)
+                            else -> PerGameScreen(pg)
+                        }
                     }
                 }
             }

@@ -1,8 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Dibutuhkan untuk memilih game/aplikasi dari daftar aplikasi terpasang -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
     <application
         android:allowBackup="false"
-        android:label="GPU Driver Manager"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Vortex GPU Driver"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <activity
             android:name=".MainActivity"
