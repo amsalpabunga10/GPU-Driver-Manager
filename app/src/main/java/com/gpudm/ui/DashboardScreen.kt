@@ -13,7 +13,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -32,8 +31,8 @@ fun DashboardScreen(vm: DashboardViewModel) {
     val loading by vm.loading.collectAsState()
     val clipboard = LocalClipboardManager.current
 
-    Scaffold { pad ->
-        Column(Modifier.padding(pad).padding(16.dp)) {
+    run {
+        Column(Modifier.padding(16.dp)) {
             Text("GPU Driver Manager", style = MaterialTheme.typography.headlineSmall)
             Text(
                 "Fase 1: deteksi root & informasi GPU (hanya baca)",
