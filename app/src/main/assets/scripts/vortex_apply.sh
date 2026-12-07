@@ -1,6 +1,6 @@
 #!/system/bin/sh
-# Vortex GPU Driver - terapkan: salin+verifikasi driver, backup stok, tulis profil, pasang modul, jalankan watcher.
-# Dijalankan sebagai root oleh aplikasi dengan STAGE=<folder berisi manifest & skrip>.
+# Vortex GPU Driver - terapkan (v0.5): salin+verifikasi driver, backup stok, siapkan layer overlay,
+# tulis profil, jalankan watcher. TIDAK mengubah /vendor. Modul boot hanya dipasang bila diminta.
 BASE="${VORTEX_BASE:-/data/adb/vortex}"
 MOD="${VORTEX_MOD:-/data/adb/modules/vortex_gpu_driver}"
 
@@ -38,86 +38,122 @@ backup_stock() {
 }
 backup_stock "$T64"
 backup_stock "$T32"
+for l in /vendor/lib64/hw/vulkan.*.so /vendor/lib/hw/vulkan.*.so; do
+  [ -f "$l" ] && [ ! -L "$l" ] && backup_stock "$l"
+done
 
-# 2. Info jalur Vulkan (HAL Vulkan di HP ini berupa symlink ke blob yang sama)
-chk_vk() { # dir target
-  for l in "$1"/vulkan.*.so; do
-    [ -e "$l" ] || continue
-    r=$(readlink -f "$l")
-    if [ "$r" = "$2" ]; then say "Vulkan HAL $l -> $r (ikut driver kustom)"
-    else say "PERINGATAN: Vulkan HAL $l tidak mengarah ke $2 (Vulkan TIDAK ikut diganti)"; fi
+# 2. Info jalur Vulkan stok
+for h in /vendor/lib64/hw /vendor/lib/hw; do
+  for l in "$h"/vulkan.*.so; do
+    [ -e "$l" ] || [ -L "$l" ] || continue
+    if [ -L "$l" ]; then say "Vulkan HAL stok: $l -> $(readlink -f "$l")"; else say "Vulkan HAL stok: $l (berkas biasa)"; fi
   done
-}
-chk_vk /vendor/lib64/hw "$T64"
-chk_vk /vendor/lib/hw "$T32"
+done
 
-# 3. Salin & verifikasi driver
-while IFS='|' read -r kind id bits src sha <&3; do
+# 3. Opsi dari manifest
+meth=overlay; boot=0
+while IFS='|' read -r kind v <&3; do
+  [ "$kind" = "M" ] && meth=$v
+  [ "$kind" = "B" ] && boot=$v
+done 3< "$STAGE/manifest"
+case "$meth" in overlay|bind) ;; *) meth=overlay;; esac
+echo "$meth" > "$BASE/method"
+say "metode mount: $meth (fallback otomatis ke yang lain bila gagal; target symlink hanya bisa overlay)"
+
+# 4. Salin & verifikasi driver, siapkan layer overlay
+while IFS='|' read -r kind id bits src sha dkind <&3; do
   [ "$kind" = "D" ] || continue
   dir="$BASE/drivers/$id"
   dest="$dir/$bits.so"
   mkdir -p "$dir"
-  rm -f "$dest.ok"
+  rm -f "$dest.ok" "$dest.target"
   cp "$src" "$dest" || { say "ERR salin $id/$bits"; continue; }
   got=$(sha256sum "$dest" | cut -d' ' -f1)
   if [ "$got" != "$sha" ]; then say "ERR hash tidak cocok $id/$bits; dihapus"; rm -f "$dest"; continue; fi
   chmod 644 "$dest"; chown 0:0 "$dest"
-  if [ "$bits" = "64" ]; then ref="$T64"; else ref="$T32"; fi
-  lab=$(stat -c %C "$ref" 2>/dev/null)
-  if [ -z "$lab" ] || [ "$lab" = "?" ]; then lab=$(ls -dZ "$ref" 2>/dev/null | cut -d' ' -f1); fi
-  if [ -n "$lab" ] && chcon "$lab" "$dest" 2>/dev/null; then
-    say "label SELinux disalin dari stok: $lab"
+
+  if [ "$bits" = "64" ]; then hwdir=/vendor/lib64/hw; eglt="$T64"; else hwdir=/vendor/lib/hw; eglt="$T32"; fi
+  if [ "$dkind" = "vulkan" ]; then
+    names=""
+    for l in "$hwdir"/vulkan.*.so; do
+      if [ -e "$l" ] || [ -L "$l" ]; then names="$names ${l##*/}"; fi
+    done
+    if [ -z "$names" ]; then say "ERR $id/$bits: tidak ada vulkan.*.so di $hwdir; nama HAL Vulkan tidak bisa ditentukan"; continue; fi
+    tdir="$hwdir"
+    first=${names# }; first=${first%% *}
+    labref=$(readlink -f "$hwdir/$first")
+    [ -n "$labref" ] || labref="$hwdir/$first"
   else
-    say "PERINGATAN: label SELinux gagal diset; game mungkin gagal memuat driver (rollback otomatis akan aktif)"
+    [ -f "$eglt" ] || { say "ERR $id/$bits: target stok tidak ada: $eglt"; continue; }
+    names=" ${eglt##*/}"
+    tdir=$(dirname "$eglt")
+    first=${eglt##*/}
+    labref="$eglt"
   fi
-  # Layer overlayfs: folder berisi HANYA berkas driver (nama = nama target), label sama dengan folder stok
-  lname=$(basename "$ref")
+
+  lab=$(stat -c %C "$labref" 2>/dev/null)
+  if [ -z "$lab" ] || [ "$lab" = "?" ]; then lab=$(ls -dZ "$labref" 2>/dev/null | cut -d' ' -f1); fi
+  dlab=$(stat -c %C "$tdir" 2>/dev/null)
+
   lay="$BASE/ovl/$id/$bits"
   rm -rf "$lay"; mkdir -p "$lay"
-  ln "$dest" "$lay/$lname" 2>/dev/null || cp "$dest" "$lay/$lname"
-  dlab=$(stat -c %C "$(dirname "$ref")" 2>/dev/null)
+  for n in $names; do
+    ln "$dest" "$lay/$n" 2>/dev/null || cp "$dest" "$lay/$n"
+    chmod 644 "$lay/$n"
+  done
+  chmod 755 "$lay"
+  if [ -n "$lab" ] && [ "$lab" != "?" ]; then
+    for n in $names; do chcon "$lab" "$lay/$n" 2>/dev/null || say "PERINGATAN: chcon gagal untuk $lay/$n"; done
+    say "label berkas dari stok: $lab"
+  else
+    say "PERINGATAN: label SELinux stok tidak terbaca; game mungkin gagal memuat driver (rollback otomatis akan aktif)"
+  fi
   if [ -n "$dlab" ] && [ "$dlab" != "?" ]; then chcon "$dlab" "$lay" 2>/dev/null; fi
-  if [ -n "$lab" ]; then chcon "$lab" "$lay/$lname" 2>/dev/null; fi
-  chmod 755 "$lay"; chmod 644 "$lay/$lname"
+
+  echo "$tdir/$first" > "$dest.target"
   touch "$dest.ok"
-  say "driver siap: $id ($bits-bit), layer overlay: $lay"
+  say "driver siap: $id ($bits-bit, $dkind) -> menimpa$names di $tdir"
 done 3< "$STAGE/manifest"
 
-# Metode mount (overlay|bind) dari manifest
-meth=overlay
-while IFS='|' read -r kind m <&3; do
-  [ "$kind" = "M" ] && meth=$m
-done 3< "$STAGE/manifest"
-case "$meth" in overlay|bind) ;; *) meth=overlay;; esac
-echo "$meth" > "$BASE/method"
-say "metode mount: $meth (fallback otomatis ke yang lain bila gagal)"
-
-# 4. Tulis profil
+# 5. Tulis profil: pkg|bits|src|target|aktif|jenis
 : > "$BASE/profiles.conf.new"
-while IFS='|' read -r kind pkg bits id <&3; do
+n_prof=0
+while IFS='|' read -r kind pkg bits id pkind <&3; do
   [ "$kind" = "P" ] || continue
   dest="$BASE/drivers/$id/$bits.so"
   [ -f "$dest.ok" ] || { say "lewati $pkg ($bits-bit): driver belum siap"; continue; }
-  if [ "$bits" = "64" ]; then t="$T64"; else t="$T32"; fi
-  [ -f "$t" ] || { say "lewati $pkg: target $t tidak ada"; continue; }
-  echo "$pkg|$bits|$dest|$t|1" >> "$BASE/profiles.conf.new"
-  say "profil: $pkg ($bits-bit) -> driver $id"
+  tgt=$(cat "$dest.target" 2>/dev/null)
+  [ -n "$tgt" ] || { say "lewati $pkg ($bits-bit): target tidak diketahui"; continue; }
+  echo "$pkg|$bits|$dest|$tgt|1|$pkind" >> "$BASE/profiles.conf.new"
+  n_prof=$((n_prof + 1))
+  say "profil: $pkg ($bits-bit, $pkind) -> $tgt"
 done 3< "$STAGE/manifest"
 mv "$BASE/profiles.conf.new" "$BASE/profiles.conf"
+[ "$n_prof" -gt 0 ] || say "CATATAN: tidak ada profil berdriver kustom. Pilih driver di profil game lalu Terapkan."
 
 # Menerapkan ulang = pengguna sadar; reset penonaktifan otomatis & penghitung gagal
 rm -f "$BASE/disabled"/* "$BASE/state"/fail_* "$BASE/state"/active_* 2>/dev/null
 
-# 5. Pasang modul (tanpa folder system => tanpa OverlayFS) + watcher
-mkdir -p "$MOD" || die "gagal membuat $MOD"
-cp "$STAGE/module.prop" "$MOD/module.prop" || die "gagal menulis module.prop"
-cp "$STAGE/vortex_service.sh" "$MOD/service.sh" || die "gagal menulis service.sh"
+# 6. Skrip watcher (selalu di /data/adb/vortex); modul boot HANYA bila diminta
 cp "$STAGE/vortex_watcher.sh" "$BASE/watcher.sh" || die "gagal menulis watcher.sh"
-touch "$MOD/skip_mount"
-chmod 755 "$MOD/service.sh" "$BASE/watcher.sh"
-rm -f "$MOD/disable" "$BASE/stop"
+cp "$STAGE/vortex_service.sh" "$BASE/service.sh" || die "gagal menulis service.sh"
+chmod 755 "$BASE/watcher.sh" "$BASE/service.sh"
+rm -f "$BASE/stop"
 
-sh "$MOD/service.sh" start-now
+if [ "$boot" = "1" ]; then
+  mkdir -p "$MOD" || die "gagal membuat $MOD"
+  cp "$STAGE/module.prop" "$MOD/module.prop" || die "gagal menulis module.prop"
+  cp "$STAGE/vortex_service.sh" "$MOD/service.sh" || die "gagal menulis service.sh modul"
+  touch "$MOD/skip_mount"
+  chmod 755 "$MOD/service.sh"
+  rm -f "$MOD/disable"
+  say "modul boot dipasang (tanpa overlay sistem); watcher jalan otomatis saat boot"
+else
+  if [ -d "$MOD" ]; then rm -rf "$MOD"; say "modul boot lama dihapus (opsi boot mati)"; fi
+  say "tanpa modul boot: tidak ada yang dipasang di /data/adb/modules; watcher perlu Terapkan setelah reboot"
+fi
+
+sh "$BASE/service.sh" start-now
 sleep 1
 wp=$(cat "$BASE/watcher.pid" 2>/dev/null)
 if [ -n "$wp" ] && [ -d "/proc/$wp" ]; then say "OK: watcher berjalan (pid $wp)"; else say "PERINGATAN: watcher tidak terlihat berjalan; cek log"; fi

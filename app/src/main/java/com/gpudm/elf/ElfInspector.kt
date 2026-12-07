@@ -17,6 +17,7 @@ data class ElfInfo(
     val exports: Set<String>,
     val importedCount: Int,
     val maliVersion: String?,
+    val mesaVersion: String?,
     val hasSectionHeaders: Boolean
 )
 
@@ -30,6 +31,7 @@ object ElfInspector {
     private const val MASK32 = 0xffffffffL
     private const val MAX_SECTION_BYTES = 64L * 1024 * 1024
     private val MALI_RE = Regex("r(\\d{1,3})p(\\d{1,2})-[0-9a-f]{5,8}")
+    private val MESA_RE = Regex("Mesa (\\d+\\.\\d+\\.\\d+[-A-Za-z0-9.]*)")
 
     private class Sec(val type: Int, val offset: Long, val size: Long, val link: Int)
 
@@ -123,10 +125,11 @@ object ElfInspector {
                 }
             }
 
+            val vers = scanVersions(raf)
             return ElfInfo(
                 size = total, bits = if (is64) 64 else 32, machine = machine, type = type,
                 soname = soname, needed = needed, exports = exports, importedCount = imported,
-                maliVersion = scanMali(raf), hasSectionHeaders = secs.isNotEmpty()
+                maliVersion = vers.first, mesaVersion = vers.second, hasSectionHeaders = secs.isNotEmpty()
             )
         }
     }
@@ -151,21 +154,24 @@ object ElfInspector {
         return String(a, off, e - off, Charsets.ISO_8859_1)
     }
 
-    /** Cari string versi Mali (mis. r54p1-12eac0) di seluruh file, per potongan 8 MB. */
-    private fun scanMali(raf: RandomAccessFile): String? {
+    /** Cari string versi Mali (r54p1-12eac0) dan Mesa (Mesa 27.0.0-devel) di seluruh file, per potongan 8 MB. */
+    private fun scanVersions(raf: RandomAccessFile): Pair<String?, String?> {
         val len = raf.length()
         val chunk = 8L * 1024 * 1024
         val overlap = 64
         val buf = ByteArray((chunk + overlap).toInt())
+        var mali: String? = null
+        var mesa: String? = null
         var pos = 0L
-        while (pos < len) {
+        while (pos < len && (mali == null || mesa == null)) {
             val n = minOf(chunk + overlap, len - pos).toInt()
             raf.seek(pos)
             raf.readFully(buf, 0, n)
-            val m = MALI_RE.find(String(buf, 0, n, Charsets.ISO_8859_1))
-            if (m != null) return m.value
+            val text = String(buf, 0, n, Charsets.ISO_8859_1)
+            if (mali == null) mali = MALI_RE.find(text)?.value
+            if (mesa == null) mesa = MESA_RE.find(text)?.groupValues?.get(1)
             pos += chunk
         }
-        return null
+        return mali to mesa
     }
 }

@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
@@ -43,6 +44,8 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
     val log: StateFlow<String> = _log.asStateFlow()
     private val _autoDisabled = MutableStateFlow<Set<String>>(emptySet())
     val autoDisabled: StateFlow<Set<String>> = _autoDisabled.asStateFlow()
+    private val _activePkgs = MutableStateFlow<Set<String>>(emptySet())
+    val activePkgs: StateFlow<Set<String>> = _activePkgs.asStateFlow()
     private val _safeMode = MutableStateFlow(false)
     val safeMode: StateFlow<Boolean> = _safeMode.asStateFlow()
     private val _busy = MutableStateFlow(false)
@@ -51,6 +54,8 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
     val dirty: StateFlow<Boolean> = _dirty.asStateFlow()
     private val _method = MutableStateFlow(Store.method(app))
     val method: StateFlow<String> = _method.asStateFlow()
+    private val _bootModule = MutableStateFlow(Store.bootModule(app))
+    val bootModule: StateFlow<Boolean> = _bootModule.asStateFlow()
     private val _verdicts = MutableStateFlow<Map<String, String>>(emptyMap())
     val verdicts: StateFlow<Map<String, String>> = _verdicts.asStateFlow()
 
@@ -87,6 +92,12 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
         _dirty.value = true
     }
 
+    fun setBootModule(on: Boolean) {
+        Store.setBootModule(ctx, on)
+        _bootModule.value = on
+        _dirty.value = true
+    }
+
     private fun saveProfiles(list: List<Profile>) {
         _profiles.value = list
         Store.saveProfiles(ctx, list)
@@ -97,7 +108,18 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
     fun importDriver(uri: Uri) = work("Mengimpor & menganalisis driver...") {
         val staged = DriverPipeline.stage(ctx, uri)
         if (staged.isEmpty()) { _status.value = "Tidak ada file .so di pilihan itu."; return@work }
-        saveItems(DriverPipeline.analyze(staged), displayName(uri))
+        var name = displayName(uri)
+        var desc = ""
+        val metaFile = File(ctx.cacheDir, "cand/meta.json")
+        if (metaFile.exists()) {
+            try {
+                val m = JSONObject(metaFile.readText())
+                m.optString("name").takeIf { it.isNotBlank() }?.let { name = it }
+                desc = listOf(m.optString("driverVersion"), m.optString("description"))
+                    .filter { it.isNotBlank() }.joinToString(" - ")
+            } catch (e: Exception) { /* meta.json rusak: abaikan */ }
+        }
+        saveItems(DriverPipeline.analyze(staged), name, desc)
     }
 
     /** Driver uji = salinan driver stok. Isinya identik, tapi file/inode-nya berbeda, jadi bisa
@@ -119,12 +141,13 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
             if (r.ok && dest.exists() && dest.length() > 0) staged += DriverPipeline.Staged(src, dest)
         }
         if (staged.isEmpty()) { _status.value = "Gagal menyalin driver stok (root ditolak?)"; return@work }
-        saveItems(DriverPipeline.analyze(staged), "Driver uji (salinan stok)")
+        saveItems(DriverPipeline.analyze(staged), "Driver uji (salinan stok)", "Isi identik driver bawaan; hanya untuk membuktikan jalur mount")
     }
 
-    private fun saveItems(items: List<DriverPipeline.Item>, name: String) {
+    private fun saveItems(items: List<DriverPipeline.Item>, name: String, desc: String) {
         val notes = StringBuilder()
-        val usable = mutableMapOf<Int, DriverPipeline.Item>()
+        data class Cand(val item: DriverPipeline.Item, val bits: Int, val kind: String)
+        val cands = mutableListOf<Cand>()
         for (item in items) {
             val a = item.analysis
             val info = a.info
@@ -134,35 +157,52 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
                 notes.appendLine("- ${item.name}: ditolak (${why?.title}: ${why?.detail})")
                 continue
             }
-            val okRole = "EGL/GLES" in a.roles && a.roles.any { it.startsWith("Vulkan HAL") }
-            if (!okRole) {
-                notes.appendLine("- ${item.name}: bukan blob EGL/GLES + Vulkan HAL (HMI), tidak bisa dipasang lewat jalur sistem")
-                continue
+            val hasEgl = "EGL/GLES" in a.roles
+            val hasHal = a.roles.any { it.startsWith("Vulkan HAL") }
+            val kind = when {
+                hasEgl && hasHal -> "egl"
+                hasHal -> "vulkan"
+                else -> {
+                    notes.appendLine("- ${item.name}: tidak punya HAL Vulkan (HMI); ICD saja tidak bisa dimuat lewat jalur HAL sistem")
+                    continue
+                }
             }
-            val cur = usable[info.bits]
-            if (cur == null || (item.name.contains("/egl/") && !cur.name.contains("/egl/"))) usable[info.bits] = item
+            cands += Cand(item, info.bits, kind)
         }
-        if (usable.isEmpty()) {
+        if (cands.isEmpty()) {
             _status.value = "Tidak ada file yang layak disimpan:\n$notes".trim()
             return
         }
+        // satu paket = satu jenis; bila campur, utamakan Mali penuh
+        val kind = if (cands.any { it.kind == "egl" }) "egl" else "vulkan"
+        for (c in cands.filter { it.kind != kind }) notes.appendLine("- ${c.item.name}: jenis berbeda dari paket ($kind), dilewati")
+        val usable = mutableMapOf<Int, Cand>()
+        for (c in cands.filter { it.kind == kind }) {
+            val cur = usable[c.bits]
+            if (cur == null || (c.item.name.contains("/egl/") && !cur.item.name.contains("/egl/"))) usable[c.bits] = c
+        }
+
         val id = UUID.randomUUID().toString().take(8)
-        val files = usable.map { (bits, item) ->
+        val files = usable.map { (bits, c) ->
             val dest = Store.driverFile(ctx, id, bits)
             dest.parentFile?.mkdirs()
-            item.file.copyTo(dest, overwrite = true)
+            c.item.file.copyTo(dest, overwrite = true)
+            val info = c.item.analysis.info
             DriverFile(
-                bits, sha256(dest), item.analysis.info?.maliVersion,
-                if (item.analysis.verdictLevel == Level.WARN) "WARN" else "PASS", item.name
+                bits, sha256(dest),
+                info?.maliVersion ?: info?.mesaVersion?.let { "Mesa $it" },
+                if (c.item.analysis.verdictLevel == Level.WARN) "WARN" else "PASS",
+                c.item.name, kind
             )
         }
-        val pkg = DriverPkg(id, name, files)
+        val pkg = DriverPkg(id, name, desc, files)
         val list = _drivers.value + pkg
         Store.saveDrivers(ctx, list)
         _drivers.value = list
-        _status.value = "Tersimpan: ${pkg.name} (${pkg.summary})" +
+        _status.value = "Tersimpan: ${pkg.name}\n${pkg.kindLabel}; ${pkg.summary}" +
             (if (pkg.hasWarn) "\nPERINGATAN: ada pemeriksaan berstatus BERISIKO." else "") +
-            (if (notes.isNotEmpty()) "\nDilewati:\n$notes" else "")
+            (if (notes.isNotEmpty()) "\nDilewati:\n$notes" else "") +
+            "\n\nLangkah berikut: pilih driver ini di profil game, lalu tekan Terapkan."
     }
 
     fun deleteDriver(id: String) {
@@ -178,32 +218,33 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) { readStatus() }
     }
 
-    fun apply() = work("Menerapkan (salin driver, backup, layer overlay, modul)...") {
+    fun apply() = work("Menerapkan (salin driver, backup, layer overlay)...") {
         val stage = stageScripts()
         val profs = _profiles.value.filter { it.enabled && it.driverId != null && pkgRe.matches(it.pkg) }
         val drvs = profs.mapNotNull { p -> _drivers.value.firstOrNull { it.id == p.driverId } }.distinctBy { it.id }
         val sb = StringBuilder()
         sb.appendLine("M|${_method.value}")
+        sb.appendLine("B|${if (_bootModule.value) 1 else 0}")
         for (d in drvs) for (f in d.files) {
             val src = Store.driverFile(ctx, d.id, f.bits)
-            if (src.exists() && sha256(src) == f.sha256) sb.appendLine("D|${d.id}|${f.bits}|${src.absolutePath}|${f.sha256}")
+            if (src.exists() && sha256(src) == f.sha256) sb.appendLine("D|${d.id}|${f.bits}|${src.absolutePath}|${f.sha256}|${f.kind}")
         }
         for (p in profs) {
             val d = drvs.firstOrNull { it.id == p.driverId } ?: continue
-            for (f in d.files) sb.appendLine("P|${p.pkg}|${f.bits}|${d.id}")
+            for (f in d.files) sb.appendLine("P|${p.pkg}|${f.bits}|${d.id}|${f.kind}")
         }
         File(stage, "manifest").writeText(sb.toString())
+        val note = if (profs.isEmpty()) "CATATAN: belum ada profil yang memilih driver kustom (semua masih Stok).\n" else ""
         val r = RootShell.exec(
             "STAGE='${stage.absolutePath}'; export STAGE; sh \"\$STAGE/vortex_apply.sh\"",
             root = true, timeoutSec = 240
         )
-        _status.value = (r.out + (if (r.err.isNotBlank()) "\n${r.err}" else "")).ifBlank { "tidak ada keluaran (root ditolak?)" }
+        _status.value = note + (r.out + (if (r.err.isNotBlank()) "\n${r.err}" else "")).ifBlank { "tidak ada keluaran (root ditolak?)" }
         if (r.ok) _dirty.value = false
         readStatus()
     }
 
     fun revert() = work("Memulihkan...") { ctl("revert") }
-    fun stopWatcher() = work("Menghentikan watcher...") { ctl("stop") }
     fun safeMode(on: Boolean) = work("Mengubah mode aman...") { ctl(if (on) "safe_on" else "safe_off") }
 
     /** Uji primitif root: nsenter, overlay/bind per proses, isolasi, chcon, notifikasi. */
@@ -252,10 +293,12 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
             else cur?.appendLine(line)
         }
         fun s(k: String) = sec[k]?.toString()?.trim().orEmpty()
-        _service.value = "${s("service")}\n\nprofil aktif (bits|driver|target):\n${s("profil_aktif").ifBlank { "(kosong)" }}"
+        val prof = s("profil_aktif")
+        _service.value = "${s("service")}\n\nprofil aktif (paket|bits|sumber|target|aktif|jenis):\n${prof.ifBlank { "(kosong)" }}"
         _log.value = s("log").ifBlank { "(belum ada log)" }
         _safeMode.value = s("service").contains("mode_aman=aktif")
         _autoDisabled.value = s("dinonaktifkan_otomatis").lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        _activePkgs.value = prof.lines().map { it.substringBefore('|').trim() }.filter { it.isNotEmpty() }.toSet()
     }
 
     /** Hentikan paksa lalu buka game, supaya proses baru ketemu watcher sebelum memuat GPU. */
@@ -279,7 +322,7 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
             ctx.assets.open("scripts/$n").use { i -> File(dir, n).outputStream().use { o -> i.copyTo(o) } }
         }
         File(dir, "module.prop").writeText(
-            "id=vortex_gpu_driver\nname=Vortex GPU Driver\nversion=0.4.0\nversionCode=4\nauthor=Vortex\n" +
+            "id=vortex_gpu_driver\nname=Vortex GPU Driver\nversion=0.5.0\nversionCode=5\nauthor=Vortex\n" +
                 "description=Pemantau per-game: overlayfs/bind driver GPU kustom ke namespace proses game. Tidak mengubah /vendor.\n"
         )
         return dir

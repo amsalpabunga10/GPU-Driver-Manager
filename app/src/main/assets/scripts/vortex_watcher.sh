@@ -75,8 +75,8 @@ guard_uid() { # pid uid  (jalur cepat logcat: uid cocok + namespace privat)
 }
 
 # Verifikasi: setelah game memuat library, cocokkan inode di /proc/PID/maps dengan inode driver kustom
-verify_pid() { # pkg pid src base
-  v_pkg=$1; v_pid=$2; v_want=$(stat -c %i "$3" 2>/dev/null); v_base=$4
+verify_pid() { # pkg pid src base kind
+  v_pkg=$1; v_pid=$2; v_want=$(stat -c %i "$3" 2>/dev/null); v_base=$4; v_kind=$5
   v_n=0
   while [ "$v_n" -lt 45 ]; do
     sleep 2; v_n=$((v_n + 1))
@@ -95,7 +95,11 @@ verify_pid() { # pkg pid src base
       return 0
     fi
   done
-  log "VERIFIKASI $v_pkg pid=$v_pid: $v_base belum dimuat dalam 90 dtk"
+  if [ "$v_kind" = "vulkan" ]; then
+    log "VERIFIKASI $v_pkg pid=$v_pid: HAL Vulkan kustom ($v_base) belum dimuat dalam 90 dtk; game mungkin memakai OpenGL ES, bukan Vulkan"
+  else
+    log "VERIFIKASI $v_pkg pid=$v_pid: $v_base belum dimuat dalam 90 dtk"
+  fi
 }
 
 get_method() {
@@ -117,20 +121,24 @@ mnt_bind() { # pid src target
   $NS -t "$1" -m mount -o bind "$2" "$3" 2>>"$LOG"
 }
 
-bind_pid() { # pkg pid src target
-  b_pkg=$1; b_pid=$2; b_src=$3; b_target=$4
+bind_pid() { # pkg pid src target kind
+  b_pkg=$1; b_pid=$2; b_src=$3; b_target=$4; b_kind=$5
   b_base=${b_target##*/}
-  if grep -q "$b_base" "/proc/$b_pid/maps" 2>/dev/null; then
+  if [ "$b_kind" != "vulkan" ] && grep -q "$b_base" "/proc/$b_pid/maps" 2>/dev/null; then
     log "TERLAMBAT $b_pkg pid=$b_pid: $b_base sudah dimuat sebelum mount. Luncurkan game lewat tombol Luncurkan di Vortex."
     return 1
   fi
   b_first=$(get_method)
   if [ "$b_first" = "overlay" ]; then b_second=bind; else b_second=overlay; fi
   for b_m in "$b_first" "$b_second"; do
+    if [ "$b_m" = "bind" ] && [ -L "$b_target" ]; then
+      log "lewati bind untuk $b_target: target symlink (bind akan menimpa file tujuan symlink); hanya overlay yang aman"
+      continue
+    fi
     if [ "$b_m" = "overlay" ]; then mnt_overlay "$b_pid" "$b_src" "$b_target"; else mnt_bind "$b_pid" "$b_src" "$b_target"; fi
     if [ $? -eq 0 ]; then
       log "MOUNT[$b_m] $b_pkg pid=$b_pid: $b_target <- $b_src"
-      ( verify_pid "$b_pkg" "$b_pid" "$b_src" "$b_base" ) </dev/null >/dev/null 2>&1 &
+      ( verify_pid "$b_pkg" "$b_pid" "$b_src" "$b_base" "$b_kind" ) </dev/null >/dev/null 2>&1 &
       return 0
     fi
     log "GAGAL mount[$b_m] $b_pkg pid=$b_pid ($b_target)"
@@ -139,19 +147,19 @@ bind_pid() { # pkg pid src target
 }
 
 # Satu (pid, bits) hanya diproses sekali: kunci atomik lewat mkdir
-bind_one() { # pkg pid bits src target
+bind_one() { # pkg pid bits src target kind
   o1_s=$(pstart "$2"); [ -n "$o1_s" ] || return 1
   mkdir "$ST/lock_$2_${o1_s}_$3" 2>/dev/null || return 0
-  if bind_pid "$1" "$2" "$4" "$5"; then echo "$2 $o1_s $(now)" > "$ST/active_$1"; fi
+  if bind_pid "$1" "$2" "$4" "$5" "$6"; then echo "$2 $o1_s $(now)" > "$ST/active_$1"; fi
 }
 
 bind_all() { # pkg pid  (semua baris profil untuk paket ini)
   [ -f "$CONF" ] || return 0
-  while IFS='|' read -r a_pkg a_bits a_src a_target a_en <&4; do
+  while IFS='|' read -r a_pkg a_bits a_src a_target a_en a_kind <&4; do
     [ "$a_pkg" = "$1" ] && [ "$a_en" = "1" ] || continue
     [ -f "$BASE/disabled/$1" ] && continue
     [ -f "$a_src" ] || continue
-    bind_one "$1" "$2" "$a_bits" "$a_src" "$a_target"
+    bind_one "$1" "$2" "$a_bits" "$a_src" "$a_target" "$a_kind"
   done 4< "$CONF"
 }
 
@@ -223,7 +231,7 @@ reap() { # pkg
 # Jalur polling (cadangan bila logcat tidak memicu)
 while [ ! -f "$BASE/stop" ] && [ ! -f "$BASE/safe_mode" ]; do
   if [ -f "$CONF" ]; then
-    while IFS='|' read -r pkg bits src target en <&3; do
+    while IFS='|' read -r pkg bits src target en kind <&3; do
       [ "$en" = "1" ] || continue
       reap "$pkg"
       [ -f "$BASE/disabled/$pkg" ] && continue
@@ -237,7 +245,7 @@ while [ ! -f "$BASE/stop" ] && [ ! -f "$BASE/safe_mode" ]; do
           [ -e "$gk" ] || { : > "$gk"; log "TUNDA $pkg pid=$pid: namespace belum terisolasi / bukan proses app"; }
           continue
         fi
-        bind_one "$pkg" "$pid" "$bits" "$src" "$target"
+        bind_one "$pkg" "$pid" "$bits" "$src" "$target" "$kind"
       done
     done 3< "$CONF"
   fi

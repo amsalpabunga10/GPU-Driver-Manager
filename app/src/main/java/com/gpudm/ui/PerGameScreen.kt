@@ -14,8 +14,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -33,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.gpudm.store.DriverPkg
@@ -47,16 +46,19 @@ fun PerGameScreen(vm: PerGameViewModel) {
     val service by vm.service.collectAsState()
     val log by vm.log.collectAsState()
     val autoDisabled by vm.autoDisabled.collectAsState()
+    val activePkgs by vm.activePkgs.collectAsState()
     val safeMode by vm.safeMode.collectAsState()
     val busy by vm.busy.collectAsState()
     val dirty by vm.dirty.collectAsState()
     val method by vm.method.collectAsState()
+    val bootModule by vm.bootModule.collectAsState()
     val verdicts by vm.verdicts.collectAsState()
     val clipboard = LocalClipboardManager.current
 
     var showPicker by remember { mutableStateOf(false) }
     var confirmApply by remember { mutableStateOf(false) }
     var confirmRevert by remember { mutableStateOf(false) }
+    var pickFor by remember { mutableStateOf<String?>(null) }              // pkg yang sedang memilih driver
     var warnPending by remember { mutableStateOf<Pair<String, String>?>(null) } // pkg -> driverId
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -72,22 +74,75 @@ fun PerGameScreen(vm: PerGameViewModel) {
             Spacer(Modifier.height(8.dp))
             Text("Driver per Game", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "Driver kustom dipasang ke proses game saja (bind-mount per namespace). " +
-                    "Partisi /vendor tidak diubah.",
+                "Tidak mengubah sistem. Driver kustom hanya terlihat oleh proses game yang kamu pilih, " +
+                    "dan hilang saat game ditutup atau HP reboot.",
                 style = MaterialTheme.typography.bodySmall
             )
         }
 
-        // ---- Layanan ----
+        // ---- 1. Pustaka driver ----
         item {
+            Text("1. Driver yang sudah diunggah", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { importLauncher.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Unggah driver") }
+                OutlinedButton(onClick = { vm.createTestDriver() }, enabled = !busy) { Text("Driver uji") }
+            }
+            Text(
+                "Bisa .zip (mis. PanVK) atau .so. Driver uji = salinan driver stok, hanya untuk membuktikan jalurnya jalan.",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+        if (drivers.isEmpty()) {
+            item { Text("Belum ada driver diunggah.", style = MaterialTheme.typography.bodyMedium) }
+        }
+        items(drivers, key = { it.id }) { d ->
+            val users = profiles.filter { it.driverId == d.id }.joinToString { it.label }
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp)) {
-                    Text("Layanan root", style = MaterialTheme.typography.titleSmall)
-                    Spacer(Modifier.height(4.dp))
+                    Text(d.name, style = MaterialTheme.typography.titleSmall)
+                    Text(d.kindLabel, fontSize = 12.sp)
+                    Text(d.summary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                    if (d.desc.isNotBlank()) Text(d.desc, fontSize = 11.sp)
+                    if (d.hasWarn) Text("BERISIKO: pemeriksaan statis tidak bisa memastikan kecocokan; buktikan lewat uji main.", fontSize = 11.sp)
+                    Text("Dipakai: ${users.ifBlank { "belum ada game" }}", fontSize = 11.sp)
+                    TextButton(onClick = { vm.deleteDriver(d.id) }, enabled = !busy) { Text("Hapus") }
+                }
+            }
+        }
+
+        // ---- 2. Profil game ----
+        item {
+            Spacer(Modifier.height(4.dp))
+            Text("2. Game & driver yang dipakai", style = MaterialTheme.typography.titleMedium)
+            Button(onClick = { vm.loadApps(); showPicker = true }) { Text("Tambah game/aplikasi") }
+        }
+        items(profiles, key = { it.pkg }) { p ->
+            ProfileCard(
+                p = p,
+                driver = drivers.firstOrNull { it.id == p.driverId },
+                applied = p.pkg in activePkgs,
+                autoDisabled = p.pkg in autoDisabled,
+                verdict = verdicts[p.pkg],
+                busy = busy,
+                onChoose = { pickFor = p.pkg },
+                onEnabled = { vm.setEnabled(p.pkg, it) },
+                onLaunch = { vm.launch(p.pkg) },
+                onVerify = { vm.verify(p.pkg) },
+                onRemove = { vm.removeProfile(p.pkg) }
+            )
+        }
+
+        // ---- 3. Terapkan & layanan ----
+        item {
+            Spacer(Modifier.height(4.dp))
+            Text("3. Terapkan", style = MaterialTheme.typography.titleMedium)
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
                     Text(service.ifBlank { "..." }, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
                     if (dirty) {
                         Spacer(Modifier.height(6.dp))
-                        Text("Ada perubahan profil yang belum diterapkan.", style = MaterialTheme.typography.bodySmall)
+                        Text("Ada perubahan yang belum diterapkan.", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -102,10 +157,20 @@ fun PerGameScreen(vm: PerGameViewModel) {
                         Switch(checked = method == "overlay", onCheckedChange = { vm.setMethod(if (it) "overlay" else "bind") })
                     }
                     Text(
-                        "Overlay per proses: tanpa soft reboot. Bila gagal, otomatis mencoba metode satunya.",
+                        "Overlay per proses tanpa soft reboot. Driver Vulkan-saja (PanVK) selalu butuh overlay " +
+                            "(bind tidak bisa menimpa symlink).",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Jalan otomatis saat boot", modifier = Modifier.padding(top = 12.dp))
+                        Switch(checked = bootModule, onCheckedChange = { vm.setBootModule(it) })
+                    }
+                    Text(
+                        if (bootModule) "Akan memasang modul kecil di /data/adb/modules (tanpa overlay sistem)."
+                        else "Mati: tidak ada yang dipasang di /data/adb/modules. Setelah reboot, tekan Terapkan lagi.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         TextButton(onClick = { vm.diagnose() }, enabled = !busy) { Text("Diagnosa root") }
                         TextButton(onClick = { vm.safeMode(!safeMode) }, enabled = !busy) {
                             Text(if (safeMode) "Matikan mode aman" else "Mode aman")
@@ -120,63 +185,12 @@ fun PerGameScreen(vm: PerGameViewModel) {
             item {
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp)) {
+                        Text("Hasil terakhir", style = MaterialTheme.typography.titleSmall)
                         Text(status, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                        TextButton(onClick = { clipboard.setText(AnnotatedString(status)) }) { Text("Salin") }
                     }
                 }
             }
-        }
-
-        // ---- Pustaka driver ----
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Pustaka driver", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { importLauncher.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Impor driver") }
-                OutlinedButton(onClick = { vm.createTestDriver() }, enabled = !busy) { Text("Driver uji") }
-            }
-            Text(
-                "Driver uji = salinan driver stok (isi sama, file berbeda). Aman untuk membuktikan game benar-benar membaca jalur kustom.",
-                style = MaterialTheme.typography.bodySmall
-            )
-            Text(
-                "Hanya blob EGL/GLES + Vulkan HAL yang lolos pemeriksaan statis yang disimpan.",
-                style = MaterialTheme.typography.bodySmall
-            )
-        }
-        items(drivers, key = { it.id }) { d ->
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp)) {
-                    Text(d.name, style = MaterialTheme.typography.titleSmall)
-                    Text(d.summary, fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-                    if (d.hasWarn) Text("BERISIKO: ada pemeriksaan berstatus WARN", fontSize = 11.sp)
-                    TextButton(onClick = { vm.deleteDriver(d.id) }, enabled = !busy) { Text("Hapus") }
-                }
-            }
-        }
-
-        // ---- Profil game ----
-        item {
-            Spacer(Modifier.height(4.dp))
-            Text("Profil game", style = MaterialTheme.typography.titleMedium)
-            Button(onClick = { vm.loadApps(); showPicker = true }) { Text("Tambah game/aplikasi") }
-        }
-        items(profiles, key = { it.pkg }) { p ->
-            ProfileCard(
-                p = p,
-                drivers = drivers,
-                autoDisabled = p.pkg in autoDisabled,
-                verdict = verdicts[p.pkg],
-                busy = busy,
-                onDriver = { id ->
-                    val d = drivers.firstOrNull { it.id == id }
-                    if (d != null && d.hasWarn) warnPending = p.pkg to d.id else vm.setDriver(p.pkg, id)
-                },
-                onEnabled = { vm.setEnabled(p.pkg, it) },
-                onLaunch = { vm.launch(p.pkg) },
-                onVerify = { vm.verify(p.pkg) },
-                onRemove = { vm.removeProfile(p.pkg) }
-            )
         }
 
         // ---- Log ----
@@ -195,15 +209,30 @@ fun PerGameScreen(vm: PerGameViewModel) {
 
     if (showPicker) AppPickerDialog(apps, onPick = { vm.addProfile(it); showPicker = false }, onDismiss = { showPicker = false })
 
+    pickFor?.let { pkg ->
+        val prof = profiles.firstOrNull { it.pkg == pkg }
+        DriverPickerDialog(
+            title = prof?.label ?: pkg,
+            drivers = drivers,
+            currentId = prof?.driverId,
+            onPick = { id ->
+                pickFor = null
+                val d = drivers.firstOrNull { it.id == id }
+                if (d != null && d.hasWarn) warnPending = pkg to d.id else vm.setDriver(pkg, id)
+            },
+            onDismiss = { pickFor = null }
+        )
+    }
+
     if (confirmApply) {
         AlertDialog(
             onDismissRequest = { confirmApply = false },
             title = { Text("Terapkan profil?") },
             text = {
                 Text(
-                    "Akan dibuat: backup driver asli, salinan driver di /data/adb/vortex, modul root " +
-                        "(tanpa overlay) dan watcher yang jalan saat boot. Partisi /vendor tidak diubah. " +
-                        "Profil yang crash 3x beruntun dinonaktifkan otomatis. Mode aman bisa mematikan semuanya."
+                    "Dibuat: backup driver asli, salinan driver di /data/adb/vortex, dan watcher yang me-mount driver " +
+                        "hanya ke proses game terpilih. Partisi /vendor tidak diubah. Profil yang crash 3x beruntun " +
+                        "dinonaktifkan otomatis. Mode aman mematikan semuanya."
                 )
             },
             confirmButton = { TextButton(onClick = { confirmApply = false; vm.apply() }) { Text("Terapkan") } },
@@ -216,7 +245,7 @@ fun PerGameScreen(vm: PerGameViewModel) {
             title = { Text("Pulihkan ke stok?") },
             text = {
                 Text(
-                    "Watcher dihentikan, profil dan salinan driver dihapus, modul dinonaktifkan. " +
+                    "Watcher dihentikan, profil dan salinan driver dihapus, modul boot (kalau ada) dinonaktifkan. " +
                         "Game yang sedang berjalan tetap memakai driver kustom sampai ditutup."
                 )
             },
@@ -238,57 +267,95 @@ fun PerGameScreen(vm: PerGameViewModel) {
 @Composable
 private fun ProfileCard(
     p: Profile,
-    drivers: List<DriverPkg>,
+    driver: DriverPkg?,
+    applied: Boolean,
     autoDisabled: Boolean,
     verdict: String?,
     busy: Boolean,
-    onDriver: (String?) -> Unit,
+    onChoose: () -> Unit,
     onEnabled: (Boolean) -> Unit,
     onLaunch: () -> Unit,
     onVerify: () -> Unit,
     onRemove: () -> Unit
 ) {
-    var menu by remember { mutableStateOf(false) }
-    val current = drivers.firstOrNull { it.id == p.driverId }
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp)) {
             Text(p.label, style = MaterialTheme.typography.titleSmall)
             Text(p.pkg, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+            Spacer(Modifier.height(4.dp))
+            Text("Driver: ${driver?.name ?: "Stok (bawaan)"}", fontSize = 13.sp)
+            if (driver != null) Text(driver.kindLabel, fontSize = 11.sp)
+            if (driver != null && p.enabled && !applied) {
+                Text("Belum diterapkan: tekan Terapkan di bagian 3.", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+            if (driver != null && applied) Text("Aktif di watcher.", fontSize = 11.sp)
+            if (autoDisabled) Text("Dinonaktifkan otomatis (crash beruntun). Terapkan ulang untuk mencoba lagi.", fontSize = 11.sp)
             if (verdict != null) {
                 val label = when (verdict) {
                     "KUSTOM" -> "HASIL: game MEMAKAI DRIVER KUSTOM"
                     "BAWAAN" -> "HASIL: game memakai driver BAWAAN"
                     "BELUM_DIMUAT" -> "HASIL: game belum memuat GPU (tunggu sampai masuk game, lalu cek lagi)"
+                    "VULKAN_BELUM_INIT" -> "HASIL: Vulkan belum diinisialisasi game (cek lagi setelah masuk game)"
+                    "GLES_SAJA" -> "HASIL: game memakai OpenGL ES, bukan Vulkan (driver Vulkan kustom tidak terpakai)"
                     "TIDAK_JALAN" -> "HASIL: game belum berjalan"
+                    "BELUM_DITERAPKAN" -> "HASIL: profil belum diterapkan"
                     "TIDAK_DIKENAL" -> "HASIL: driver yang dimuat tidak dikenali (lihat detail)"
                     else -> "HASIL: $verdict"
                 }
+                Spacer(Modifier.height(4.dp))
                 Text(label, style = MaterialTheme.typography.titleSmall)
             }
-            if (autoDisabled) Text("Dinonaktifkan otomatis (crash beruntun). Terapkan ulang untuk mencoba lagi.", fontSize = 11.sp)
             Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                androidx.compose.foundation.layout.Box {
-                    OutlinedButton(onClick = { menu = true }) { Text(current?.name ?: "Stok (bawaan)") }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text("Stok (bawaan)") }, onClick = { menu = false; onDriver(null) })
-                        drivers.forEach { d ->
-                            DropdownMenuItem(
-                                text = { Text(d.name + if (d.hasWarn) " (berisiko)" else "") },
-                                onClick = { menu = false; onDriver(d.id) }
-                            )
-                        }
-                    }
-                }
+                OutlinedButton(onClick = onChoose) { Text("Pilih driver") }
                 Switch(checked = p.enabled, onCheckedChange = onEnabled)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(onClick = onLaunch, enabled = !busy) { Text("Luncurkan") }
                 TextButton(onClick = onVerify) { Text("Cek driver") }
                 TextButton(onClick = onRemove, enabled = !busy) { Text("Hapus") }
             }
         }
     }
+}
+
+@Composable
+private fun DriverPickerDialog(
+    title: String,
+    drivers: List<DriverPkg>,
+    currentId: String?,
+    onPick: (String?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Driver untuk $title") },
+        text = {
+            LazyColumn(Modifier.height(340.dp)) {
+                item {
+                    TextButton(onClick = { onPick(null) }, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Text((if (currentId == null) "● " else "○ ") + "Stok (bawaan sistem)")
+                            Text("Tidak ada perubahan untuk game ini", fontSize = 10.sp)
+                        }
+                    }
+                }
+                items(drivers, key = { it.id }) { d ->
+                    TextButton(onClick = { onPick(d.id) }, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Text((if (currentId == d.id) "● " else "○ ") + d.name)
+                            Text(d.kindLabel + " | " + d.summary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                }
+                if (drivers.isEmpty()) {
+                    item { Text("Belum ada driver. Unggah dulu di bagian 1.", fontSize = 12.sp) }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Tutup") } }
+    )
 }
 
 @Composable

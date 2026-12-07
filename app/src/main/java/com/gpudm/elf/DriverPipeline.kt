@@ -29,6 +29,10 @@ object DriverPipeline {
             for (e in z.entries()) {
                 if (e.isDirectory) continue
                 val base = e.name.substringAfterLast('/')
+                if (base == "meta.json" && e.size < 64 * 1024) {
+                    z.getInputStream(e).use { i -> File(dir, "meta.json").outputStream().use { o -> i.copyTo(o) } }
+                    continue
+                }
                 if (!(base.endsWith(".so") || base.contains(".so."))) continue
                 if (e.size > 300L * 1024 * 1024 || out.size >= 20) continue
                 val safeBase = base.replace(Regex("[^A-Za-z0-9._+-]"), "_")

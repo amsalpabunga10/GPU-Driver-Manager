@@ -84,45 +84,60 @@ do_diag() {
   rm -rf "$T"
 }
 
+rank() {
+  case "$1" in
+    BELUM_DIMUAT) echo 0;; VULKAN_BELUM_INIT) echo 1;; GLES_SAJA) echo 2;;
+    BAWAAN) echo 3;; TIDAK_DIKENAL) echo 4;; KUSTOM) echo 5;; *) echo 0;;
+  esac
+}
+setv() { if [ "$(rank "$1")" -gt "$(rank "$verdict")" ]; then verdict=$1; fi; }
+
 do_verify() {
   pkg=$1
   case "$pkg" in ""|*[!A-Za-z0-9._]*) echo "VERDICT=ERR"; echo "nama paket tidak valid"; return 1;; esac
+  if [ ! -s "$BASE/profiles.conf" ] || ! grep -qF "$pkg|" "$BASE/profiles.conf"; then
+    echo "VERDICT=BELUM_DITERAPKAN"
+    echo "Belum ada profil aktif untuk $pkg. Pilih driver di profil game lalu tekan Terapkan."
+    return 0
+  fi
   pids=$(pidof "$pkg" 2>/dev/null)
   if [ -z "$pids" ]; then echo "VERDICT=TIDAK_JALAN"; echo "Game belum berjalan. Buka lewat tombol Luncurkan."; return 0; fi
-  EGL=$(getprop ro.hardware.egl)
   verdict=BELUM_DIMUAT
   mkdir -p "$BASE/state"
-  tmp="$BASE/state/verify.tmp"
+  tmp="$BASE/state/verify.maps"
   for pid in $pids; do
     echo "pid=$pid mnt-ns=$(readlink /proc/$pid/ns/mnt) (init=$(readlink /proc/1/ns/mnt))"
     echo "mount di folder driver (dari sudut pandang proses):"
-    grep -E " /vendor/lib(64)?/egl( |/)" "/proc/$pid/mountinfo" 2>/dev/null | cut -c1-220
-    grep "libGLES_$EGL" "/proc/$pid/maps" > "$tmp" 2>/dev/null
-    if [ ! -s "$tmp" ]; then echo "libGLES_$EGL belum dimuat proses ini (game belum memakai GPU)."; continue; fi
-    verdict=TIDAK_DIKENAL
-    while read -r addr perms off dev ino path <&4; do
-      [ -n "$ino" ] || continue
-      for bits in 64 32; do
-        if [ "$bits" = "64" ]; then T="/vendor/lib64/egl/libGLES_$EGL.so"; else T="/vendor/lib/egl/libGLES_$EGL.so"; fi
-        [ -f "$T" ] || continue
-        sino=$(stat -c %i "$T" 2>/dev/null)
-        cino=""
-        if [ -f "$BASE/profiles.conf" ]; then
-          while IFS='|' read -r p b s t e <&5; do
-            if [ "$p" = "$pkg" ] && [ "$b" = "$bits" ]; then cino=$(stat -c %i "$s" 2>/dev/null); fi
-          done 5< "$BASE/profiles.conf"
-        fi
-        if [ -n "$cino" ] && [ "$cino" = "$sino" ]; then
-          echo "peta ($bits-bit): inode $ino dev $dev -> AMBIGU (inode kustom = inode stok)"
-        elif [ -n "$cino" ] && [ "$ino" = "$cino" ]; then
-          echo "peta ($bits-bit): inode $ino dev $dev -> DRIVER KUSTOM"
-          verdict=KUSTOM
+    grep -E " /vendor/lib(64)?/(egl|hw) " "/proc/$pid/mountinfo" 2>/dev/null | cut -c1-200
+    cp "/proc/$pid/maps" "$tmp" 2>/dev/null || { echo "maps tidak terbaca"; continue; }
+    while IFS='|' read -r p b s t e k <&5; do
+      [ "$p" = "$pkg" ] || continue
+      tb=${t##*/}
+      cino=$(stat -c %i "$s" 2>/dev/null)
+      if [ "$k" = "vulkan" ]; then sino=$(stat -L -c %i "$t" 2>/dev/null); else sino=$(stat -c %i "$t" 2>/dev/null); fi
+      line=$(grep -m1 "$tb" "$tmp" 2>/dev/null)
+      if [ -n "$line" ]; then
+        set -- $line
+        dev=$4; ino=$5
+        if [ -n "$cino" ] && [ "$ino" = "$cino" ] && [ "$cino" != "$sino" ]; then
+          echo "[$b-bit] $tb inode $ino dev $dev -> DRIVER KUSTOM"; setv KUSTOM
         elif [ "$ino" = "$sino" ]; then
-          echo "peta ($bits-bit): inode $ino dev $dev -> driver bawaan"
-          [ "$verdict" = "KUSTOM" ] || verdict=BAWAAN
+          echo "[$b-bit] $tb inode $ino dev $dev -> driver bawaan"; setv BAWAAN
+        else
+          echo "[$b-bit] $tb inode $ino dev $dev -> tidak dikenali (kustom=$cino stok=$sino)"; setv TIDAK_DIKENAL
         fi
-      done
-    done 4< "$tmp"
+      elif [ "$k" = "vulkan" ]; then
+        if grep -q "/libvulkan.so" "$tmp"; then
+          echo "[$b-bit] loader Vulkan sudah dimuat, tetapi HAL kustom ($tb) belum dimuat"; setv VULKAN_BELUM_INIT
+        elif grep -q "libGLES_" "$tmp"; then
+          echo "[$b-bit] game memakai OpenGL ES (Vulkan tidak dipakai); driver Vulkan kustom tidak terpakai"; setv GLES_SAJA
+        else
+          echo "[$b-bit] belum ada library GPU yang dimuat"
+        fi
+      else
+        echo "[$b-bit] $tb belum dimuat proses ini"
+      fi
+    done 5< "$BASE/profiles.conf"
     rm -f "$tmp"
   done
   echo "VERDICT=$verdict"

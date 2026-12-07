@@ -22,7 +22,7 @@ data class Analysis(
         info?.let {
             appendLine("ELF ${it.bits}-bit, machine=${it.machine}, type=${it.type}, ukuran=${it.size} B")
             appendLine("soname=${it.soname ?: "-"}")
-            appendLine("versi Mali=${it.maliVersion ?: "tidak ditemukan"}")
+            appendLine("versi Mali=${it.maliVersion ?: "tidak ditemukan"}  Mesa=${it.mesaVersion ?: "-"}")
             appendLine("simbol: ${it.exports.size} diekspor, ${it.importedCount} diimpor")
             appendLine("peran: ${if (roles.isEmpty()) "tidak dikenali" else roles.joinToString(", ")}")
             appendLine("NEEDED: ${it.needed.joinToString(", ").ifEmpty { "-" }}")
@@ -104,6 +104,11 @@ object CompatEngine {
         val cv = info.maliVersion?.let { Regex("r(\\d+)p(\\d+)").find(it) }
         if (kv == null) {
             checks += Check(Level.WARN, "Versi vs kernel", "versi mali_kbase tidak terbaca")
+        } else if (cv == null && info.mesaVersion != null) {
+            checks += Check(
+                Level.INFO, "Versi vs kernel",
+                "driver Mesa ${info.mesaVersion} (bukan blob Arm): versi kernel ($kbaseVersion) dinegosiasikan driver saat runtime; hanya bisa dibuktikan lewat uji main"
+            )
         } else if (cv == null) {
             checks += Check(Level.WARN, "Versi vs kernel", "bukan blob Arm (versi tidak ditemukan); kecocokan dengan kernel ($kbaseVersion) tidak bisa diverifikasi")
         } else {
