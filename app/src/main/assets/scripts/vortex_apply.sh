@@ -70,9 +70,27 @@ while IFS='|' read -r kind id bits src sha <&3; do
   else
     say "PERINGATAN: label SELinux gagal diset; game mungkin gagal memuat driver (rollback otomatis akan aktif)"
   fi
+  # Layer overlayfs: folder berisi HANYA berkas driver (nama = nama target), label sama dengan folder stok
+  lname=$(basename "$ref")
+  lay="$BASE/ovl/$id/$bits"
+  rm -rf "$lay"; mkdir -p "$lay"
+  ln "$dest" "$lay/$lname" 2>/dev/null || cp "$dest" "$lay/$lname"
+  dlab=$(stat -c %C "$(dirname "$ref")" 2>/dev/null)
+  if [ -n "$dlab" ] && [ "$dlab" != "?" ]; then chcon "$dlab" "$lay" 2>/dev/null; fi
+  if [ -n "$lab" ]; then chcon "$lab" "$lay/$lname" 2>/dev/null; fi
+  chmod 755 "$lay"; chmod 644 "$lay/$lname"
   touch "$dest.ok"
-  say "driver siap: $id ($bits-bit)"
+  say "driver siap: $id ($bits-bit), layer overlay: $lay"
 done 3< "$STAGE/manifest"
+
+# Metode mount (overlay|bind) dari manifest
+meth=overlay
+while IFS='|' read -r kind m <&3; do
+  [ "$kind" = "M" ] && meth=$m
+done 3< "$STAGE/manifest"
+case "$meth" in overlay|bind) ;; *) meth=overlay;; esac
+echo "$meth" > "$BASE/method"
+say "metode mount: $meth (fallback otomatis ke yang lain bila gagal)"
 
 # 4. Tulis profil
 : > "$BASE/profiles.conf.new"
@@ -88,7 +106,7 @@ done 3< "$STAGE/manifest"
 mv "$BASE/profiles.conf.new" "$BASE/profiles.conf"
 
 # Menerapkan ulang = pengguna sadar; reset penonaktifan otomatis & penghitung gagal
-rm -f "$BASE/disabled"/* "$BASE/state"/fail_* 2>/dev/null
+rm -f "$BASE/disabled"/* "$BASE/state"/fail_* "$BASE/state"/active_* 2>/dev/null
 
 # 5. Pasang modul (tanpa folder system => tanpa OverlayFS) + watcher
 mkdir -p "$MOD" || die "gagal membuat $MOD"

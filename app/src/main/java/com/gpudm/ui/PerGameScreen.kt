@@ -50,6 +50,8 @@ fun PerGameScreen(vm: PerGameViewModel) {
     val safeMode by vm.safeMode.collectAsState()
     val busy by vm.busy.collectAsState()
     val dirty by vm.dirty.collectAsState()
+    val method by vm.method.collectAsState()
+    val verdicts by vm.verdicts.collectAsState()
     val clipboard = LocalClipboardManager.current
 
     var showPicker by remember { mutableStateOf(false) }
@@ -93,6 +95,18 @@ fun PerGameScreen(vm: PerGameViewModel) {
                         OutlinedButton(onClick = { confirmRevert = true }, enabled = !busy) { Text("Pulihkan") }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Metode: " + (if (method == "overlay") "Overlay FS" else "Bind"),
+                            modifier = Modifier.padding(top = 12.dp)
+                        )
+                        Switch(checked = method == "overlay", onCheckedChange = { vm.setMethod(if (it) "overlay" else "bind") })
+                    }
+                    Text(
+                        "Overlay per proses: tanpa soft reboot. Bila gagal, otomatis mencoba metode satunya.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { vm.diagnose() }, enabled = !busy) { Text("Diagnosa root") }
                         TextButton(onClick = { vm.safeMode(!safeMode) }, enabled = !busy) {
                             Text(if (safeMode) "Matikan mode aman" else "Mode aman")
                         }
@@ -117,9 +131,14 @@ fun PerGameScreen(vm: PerGameViewModel) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Pustaka driver", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
             }
-            Button(onClick = { importLauncher.launch(arrayOf("*/*")) }, enabled = !busy) {
-                Text("Impor driver (.so / .zip)")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { importLauncher.launch(arrayOf("*/*")) }, enabled = !busy) { Text("Impor driver") }
+                OutlinedButton(onClick = { vm.createTestDriver() }, enabled = !busy) { Text("Driver uji") }
             }
+            Text(
+                "Driver uji = salinan driver stok (isi sama, file berbeda). Aman untuk membuktikan game benar-benar membaca jalur kustom.",
+                style = MaterialTheme.typography.bodySmall
+            )
             Text(
                 "Hanya blob EGL/GLES + Vulkan HAL yang lolos pemeriksaan statis yang disimpan.",
                 style = MaterialTheme.typography.bodySmall
@@ -147,6 +166,7 @@ fun PerGameScreen(vm: PerGameViewModel) {
                 p = p,
                 drivers = drivers,
                 autoDisabled = p.pkg in autoDisabled,
+                verdict = verdicts[p.pkg],
                 busy = busy,
                 onDriver = { id ->
                     val d = drivers.firstOrNull { it.id == id }
@@ -154,6 +174,7 @@ fun PerGameScreen(vm: PerGameViewModel) {
                 },
                 onEnabled = { vm.setEnabled(p.pkg, it) },
                 onLaunch = { vm.launch(p.pkg) },
+                onVerify = { vm.verify(p.pkg) },
                 onRemove = { vm.removeProfile(p.pkg) }
             )
         }
@@ -219,10 +240,12 @@ private fun ProfileCard(
     p: Profile,
     drivers: List<DriverPkg>,
     autoDisabled: Boolean,
+    verdict: String?,
     busy: Boolean,
     onDriver: (String?) -> Unit,
     onEnabled: (Boolean) -> Unit,
     onLaunch: () -> Unit,
+    onVerify: () -> Unit,
     onRemove: () -> Unit
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -231,6 +254,17 @@ private fun ProfileCard(
         Column(Modifier.padding(12.dp)) {
             Text(p.label, style = MaterialTheme.typography.titleSmall)
             Text(p.pkg, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+            if (verdict != null) {
+                val label = when (verdict) {
+                    "KUSTOM" -> "HASIL: game MEMAKAI DRIVER KUSTOM"
+                    "BAWAAN" -> "HASIL: game memakai driver BAWAAN"
+                    "BELUM_DIMUAT" -> "HASIL: game belum memuat GPU (tunggu sampai masuk game, lalu cek lagi)"
+                    "TIDAK_JALAN" -> "HASIL: game belum berjalan"
+                    "TIDAK_DIKENAL" -> "HASIL: driver yang dimuat tidak dikenali (lihat detail)"
+                    else -> "HASIL: $verdict"
+                }
+                Text(label, style = MaterialTheme.typography.titleSmall)
+            }
             if (autoDisabled) Text("Dinonaktifkan otomatis (crash beruntun). Terapkan ulang untuk mencoba lagi.", fontSize = 11.sp)
             Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -250,6 +284,7 @@ private fun ProfileCard(
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onLaunch, enabled = !busy) { Text("Luncurkan") }
+                TextButton(onClick = onVerify) { Text("Cek driver") }
                 TextButton(onClick = onRemove, enabled = !busy) { Text("Hapus") }
             }
         }

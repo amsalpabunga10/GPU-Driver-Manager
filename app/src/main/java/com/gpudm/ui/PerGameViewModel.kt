@@ -49,6 +49,10 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
     private val _dirty = MutableStateFlow(false)
     val dirty: StateFlow<Boolean> = _dirty.asStateFlow()
+    private val _method = MutableStateFlow(Store.method(app))
+    val method: StateFlow<String> = _method.asStateFlow()
+    private val _verdicts = MutableStateFlow<Map<String, String>>(emptyMap())
+    val verdicts: StateFlow<Map<String, String>> = _verdicts.asStateFlow()
 
     // ---------- profil ----------
     fun loadApps() {
@@ -77,6 +81,12 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
     fun setEnabled(pkg: String, on: Boolean) =
         saveProfiles(_profiles.value.map { if (it.pkg == pkg) it.copy(enabled = on) else it })
 
+    fun setMethod(m: String) {
+        Store.setMethod(ctx, m)
+        _method.value = m
+        _dirty.value = true
+    }
+
     private fun saveProfiles(list: List<Profile>) {
         _profiles.value = list
         Store.saveProfiles(ctx, list)
@@ -87,10 +97,34 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
     fun importDriver(uri: Uri) = work("Mengimpor & menganalisis driver...") {
         val staged = DriverPipeline.stage(ctx, uri)
         if (staged.isEmpty()) { _status.value = "Tidak ada file .so di pilihan itu."; return@work }
-        val items = DriverPipeline.analyze(staged)
+        saveItems(DriverPipeline.analyze(staged), displayName(uri))
+    }
+
+    /** Driver uji = salinan driver stok. Isinya identik, tapi file/inode-nya berbeda, jadi bisa
+     *  membuktikan jalur kustom dipakai game tanpa risiko driver asing. */
+    fun createTestDriver() = work("Membuat driver uji dari salinan driver stok...") {
+        val egl = RootShell.exec("getprop ro.hardware.egl", root = false).out.trim()
+        if (!Regex("[A-Za-z0-9_]+").matches(egl)) { _status.value = "ro.hardware.egl tidak terbaca"; return@work }
+        val dir = File(ctx.cacheDir, "ref_test").apply { deleteRecursively(); mkdirs() }
+        val staged = mutableListOf<DriverPipeline.Staged>()
+        for ((bits, src) in listOf(
+            64 to "/vendor/lib64/egl/libGLES_$egl.so",
+            32 to "/vendor/lib/egl/libGLES_$egl.so"
+        )) {
+            val dest = File(dir, "stok_$bits.so")
+            val r = RootShell.exec(
+                "cat '$src' > '${dest.absolutePath}' && chmod 644 '${dest.absolutePath}'",
+                root = true, timeoutSec = 60
+            )
+            if (r.ok && dest.exists() && dest.length() > 0) staged += DriverPipeline.Staged(src, dest)
+        }
+        if (staged.isEmpty()) { _status.value = "Gagal menyalin driver stok (root ditolak?)"; return@work }
+        saveItems(DriverPipeline.analyze(staged), "Driver uji (salinan stok)")
+    }
+
+    private fun saveItems(items: List<DriverPipeline.Item>, name: String) {
         val notes = StringBuilder()
         val usable = mutableMapOf<Int, DriverPipeline.Item>()
-
         for (item in items) {
             val a = item.analysis
             val info = a.info
@@ -110,9 +144,8 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (usable.isEmpty()) {
             _status.value = "Tidak ada file yang layak disimpan:\n$notes".trim()
-            return@work
+            return
         }
-
         val id = UUID.randomUUID().toString().take(8)
         val files = usable.map { (bits, item) ->
             val dest = Store.driverFile(ctx, id, bits)
@@ -123,7 +156,7 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
                 if (item.analysis.verdictLevel == Level.WARN) "WARN" else "PASS", item.name
             )
         }
-        val pkg = DriverPkg(id, displayName(uri), files)
+        val pkg = DriverPkg(id, name, files)
         val list = _drivers.value + pkg
         Store.saveDrivers(ctx, list)
         _drivers.value = list
@@ -145,11 +178,12 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) { readStatus() }
     }
 
-    fun apply() = work("Menerapkan (salin driver, backup, pasang modul)...") {
+    fun apply() = work("Menerapkan (salin driver, backup, layer overlay, modul)...") {
         val stage = stageScripts()
         val profs = _profiles.value.filter { it.enabled && it.driverId != null && pkgRe.matches(it.pkg) }
         val drvs = profs.mapNotNull { p -> _drivers.value.firstOrNull { it.id == p.driverId } }.distinctBy { it.id }
         val sb = StringBuilder()
+        sb.appendLine("M|${_method.value}")
         for (d in drvs) for (f in d.files) {
             val src = Store.driverFile(ctx, d.id, f.bits)
             if (src.exists() && sha256(src) == f.sha256) sb.appendLine("D|${d.id}|${f.bits}|${src.absolutePath}|${f.sha256}")
@@ -171,6 +205,34 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
     fun revert() = work("Memulihkan...") { ctl("revert") }
     fun stopWatcher() = work("Menghentikan watcher...") { ctl("stop") }
     fun safeMode(on: Boolean) = work("Mengubah mode aman...") { ctl(if (on) "safe_on" else "safe_off") }
+
+    /** Uji primitif root: nsenter, overlay/bind per proses, isolasi, chcon, notifikasi. */
+    fun diagnose() = work("Menjalankan diagnosa root...") {
+        val stage = stageScripts()
+        val r = RootShell.exec(
+            "STAGE='${stage.absolutePath}'; DIAG_PID=${android.os.Process.myPid()}; export STAGE DIAG_PID; " +
+                "sh \"\$STAGE/vortex_ctl.sh\" diag",
+            root = true, timeoutSec = 120
+        )
+        _status.value = r.out.lines().filter { !it.startsWith("###") }.joinToString("\n")
+            .ifBlank { "tidak ada keluaran (root ditolak?) ${r.err}" }
+    }
+
+    /** Apakah game yang sedang berjalan memakai driver kustom atau bawaan? */
+    fun verify(pkg: String) {
+        if (!pkgRe.matches(pkg)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val stage = stageScripts()
+            val r = RootShell.exec(
+                "STAGE='${stage.absolutePath}'; sh \"\$STAGE/vortex_ctl.sh\" verify '$pkg'",
+                root = true, timeoutSec = 60
+            )
+            val v = r.out.lines().firstOrNull { it.startsWith("VERDICT=") }?.removePrefix("VERDICT=")?.trim()
+                ?: "ERR"
+            _verdicts.value = _verdicts.value + (pkg to v)
+            _status.value = "Cek driver $pkg:\n" + r.out.ifBlank { r.err }
+        }
+    }
 
     private fun ctl(cmd: String) {
         val stage = stageScripts()
@@ -200,6 +262,7 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
     fun launch(pkg: String) {
         viewModelScope.launch(Dispatchers.IO) {
             RootShell.exec("am force-stop '$pkg'", root = true, timeoutSec = 10)
+            _verdicts.value = _verdicts.value - pkg
             delay(500)
             val i = ctx.packageManager.getLaunchIntentForPackage(pkg)
             if (i == null) { _status.value = "Tidak bisa membuka $pkg"; return@launch }
@@ -216,8 +279,8 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
             ctx.assets.open("scripts/$n").use { i -> File(dir, n).outputStream().use { o -> i.copyTo(o) } }
         }
         File(dir, "module.prop").writeText(
-            "id=vortex_gpu_driver\nname=Vortex GPU Driver\nversion=0.3.0\nversionCode=3\nauthor=Vortex\n" +
-                "description=Pemantau per-game: bind-mount driver GPU kustom ke namespace proses game. Tidak mengubah /vendor.\n"
+            "id=vortex_gpu_driver\nname=Vortex GPU Driver\nversion=0.4.0\nversionCode=4\nauthor=Vortex\n" +
+                "description=Pemantau per-game: overlayfs/bind driver GPU kustom ke namespace proses game. Tidak mengubah /vendor.\n"
         )
         return dir
     }

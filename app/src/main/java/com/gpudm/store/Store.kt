@@ -27,6 +27,17 @@ object Store {
     fun driverFile(ctx: Context, id: String, bits: Int) = File(ctx.filesDir, "drivers/$id/$bits.so")
     fun driverDir(ctx: Context, id: String) = File(ctx.filesDir, "drivers/$id")
 
+    /** Metode mount per-proses: "overlay" (default) atau "bind". */
+    fun method(ctx: Context): String {
+        val f = File(ctx.filesDir, "vortex_method")
+        val v = try { if (f.exists()) f.readText().trim() else "" } catch (e: Exception) { "" }
+        return if (v == "bind" || v == "overlay") v else "overlay"
+    }
+
+    fun setMethod(ctx: Context, m: String) {
+        if (m == "bind" || m == "overlay") File(ctx.filesDir, "vortex_method").writeText(m)
+    }
+
     private fun readArr(f: File): JSONArray =
         try { if (f.exists()) JSONArray(f.readText()) else JSONArray() } catch (e: Exception) { JSONArray() }
 

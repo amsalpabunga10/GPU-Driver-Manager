@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Vortex GPU Driver - kontrol: status | stop | revert | safe_on | safe_off
+# Vortex GPU Driver - kontrol: status | stop | revert | safe_on | safe_off | diag | verify <paket>
 BASE="${VORTEX_BASE:-/data/adb/vortex}"
 MOD="${VORTEX_MOD:-/data/adb/modules/vortex_gpu_driver}"
 
@@ -17,11 +17,123 @@ stop_watcher() {
   wp=$(watcher_pid) && kill "$wp" 2>/dev/null
 }
 
+find_ns() {
+  NS=""
+  if command -v nsenter >/dev/null 2>&1; then NS="nsenter"; return 0; fi
+  for b in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox; do
+    if [ -x "$b" ] && "$b" --list 2>/dev/null | grep -qx nsenter; then NS="$b nsenter"; return 0; fi
+  done
+  return 1
+}
+
+d_ok() { echo "[OK] $*"; }
+d_no() { echo "[GAGAL] $*"; }
+d_in() { echo "[INFO] $*"; }
+
+do_diag() {
+  echo "### diag"
+  d_in "uid=$(id -u) selinux=$(getenforce 2>/dev/null) domain=$(cat /proc/self/attr/current 2>/dev/null)"
+  d_in "kernel=$(uname -r) android=$(getprop ro.build.version.release) sdk=$(getprop ro.build.version.sdk)"
+  d_in "ro.hardware.egl=$(getprop ro.hardware.egl) ro.hardware.vulkan=$(getprop ro.hardware.vulkan)"
+  if grep -qw overlay /proc/filesystems; then d_ok "kernel mendukung overlayfs"; else d_no "overlayfs tidak ada di /proc/filesystems"; fi
+  for t in mount umount logcat pidof chcon sha256sum stat; do
+    if tp=$(command -v $t); then d_ok "$t: $tp"; else d_no "$t tidak ditemukan"; fi
+  done
+  if find_ns; then d_ok "nsenter: $NS"; else d_no "nsenter tidak ditemukan (butuh toybox nsenter atau busybox)"; return 0; fi
+
+  [ -n "$DIAG_PID" ] || { d_no "DIAG_PID kosong"; return 0; }
+  mine=$(readlink "/proc/$DIAG_PID/ns/mnt" 2>/dev/null)
+  if [ -z "$mine" ] || [ "$mine" = "$(readlink /proc/1/ns/mnt)" ]; then
+    d_no "proses uji tidak punya namespace privat; uji mount dibatalkan demi keamanan"; return 0
+  fi
+  for z in $(pidof zygote64 zygote 2>/dev/null); do
+    if [ "$mine" = "$(readlink "/proc/$z/ns/mnt")" ]; then d_no "namespace proses uji = zygote; dibatalkan"; return 0; fi
+  done
+  d_ok "proses uji (pid $DIAG_PID) punya namespace mount privat"
+
+  T="$BASE/diag"; rm -rf "$T"; mkdir -p "$T/low" "$T/top"
+  echo stock > "$T/low/f"; echo custom > "$T/top/f"
+
+  # --- overlay per proses (jalur produksi: nsenter ke proses app) ---
+  out=$($NS -t "$DIAG_PID" -m mount -t overlay overlay -o "lowerdir=$T/top:$T/low" "$T/low" 2>&1)
+  seen=$(cat "/proc/$DIAG_PID/root$T/low/f" 2>/dev/null)
+  if [ "$seen" = "custom" ]; then d_ok "OVERLAY per proses berfungsi (proses melihat file kustom)"; else d_no "OVERLAY per proses gagal: $out (terlihat: '$seen')"; fi
+  $NS -t "$DIAG_PID" -m umount -l "$T/low" 2>/dev/null
+
+  # --- bind per proses ---
+  out=$($NS -t "$DIAG_PID" -m mount -o bind "$T/top/f" "$T/low/f" 2>&1)
+  seen=$(cat "/proc/$DIAG_PID/root$T/low/f" 2>/dev/null)
+  if [ "$seen" = "custom" ]; then d_ok "BIND per proses berfungsi"; else d_no "BIND per proses gagal: $out (terlihat: '$seen')"; fi
+  $NS -t "$DIAG_PID" -m umount -l "$T/low/f" 2>/dev/null
+
+  # --- isolasi: namespace global tidak boleh ikut berubah ---
+  if [ "$(cat "$T/low/f")" = "stock" ]; then d_ok "namespace global tidak ikut berubah (terisolasi)"; else d_no "BOCOR: namespace global ikut berubah!"; umount -l "$T/low/f" 2>/dev/null; umount -l "$T/low" 2>/dev/null; fi
+
+  # --- label SELinux ---
+  EGL=$(getprop ro.hardware.egl)
+  ref="/vendor/lib64/egl/libGLES_$EGL.so"
+  if [ -f "$ref" ]; then
+    lab=$(stat -c %C "$ref" 2>/dev/null)
+    if chcon "$lab" "$T/top/f" 2>/dev/null && [ "$(stat -c %C "$T/top/f" 2>/dev/null)" = "$lab" ]; then d_ok "chcon berhasil ($lab)"; else d_no "chcon gagal/tidak menempel (label stok: '$lab'); game bisa ditolak SELinux"; fi
+  else
+    d_no "driver stok tidak ditemukan: $ref"
+  fi
+
+  # --- notifikasi ---
+  if cmd notification post -t "Vortex GPU Driver" vortex_diag "Tes notifikasi diagnosa" >/dev/null 2>&1; then d_ok "cmd notification post terkirim"; else d_in "cmd notification post gagal (notifikasi dalam game tidak akan muncul)"; fi
+  rm -rf "$T"
+}
+
+do_verify() {
+  pkg=$1
+  case "$pkg" in ""|*[!A-Za-z0-9._]*) echo "VERDICT=ERR"; echo "nama paket tidak valid"; return 1;; esac
+  pids=$(pidof "$pkg" 2>/dev/null)
+  if [ -z "$pids" ]; then echo "VERDICT=TIDAK_JALAN"; echo "Game belum berjalan. Buka lewat tombol Luncurkan."; return 0; fi
+  EGL=$(getprop ro.hardware.egl)
+  verdict=BELUM_DIMUAT
+  mkdir -p "$BASE/state"
+  tmp="$BASE/state/verify.tmp"
+  for pid in $pids; do
+    echo "pid=$pid mnt-ns=$(readlink /proc/$pid/ns/mnt) (init=$(readlink /proc/1/ns/mnt))"
+    echo "mount di folder driver (dari sudut pandang proses):"
+    grep -E " /vendor/lib(64)?/egl( |/)" "/proc/$pid/mountinfo" 2>/dev/null | cut -c1-220
+    grep "libGLES_$EGL" "/proc/$pid/maps" > "$tmp" 2>/dev/null
+    if [ ! -s "$tmp" ]; then echo "libGLES_$EGL belum dimuat proses ini (game belum memakai GPU)."; continue; fi
+    verdict=TIDAK_DIKENAL
+    while read -r addr perms off dev ino path <&4; do
+      [ -n "$ino" ] || continue
+      for bits in 64 32; do
+        if [ "$bits" = "64" ]; then T="/vendor/lib64/egl/libGLES_$EGL.so"; else T="/vendor/lib/egl/libGLES_$EGL.so"; fi
+        [ -f "$T" ] || continue
+        sino=$(stat -c %i "$T" 2>/dev/null)
+        cino=""
+        if [ -f "$BASE/profiles.conf" ]; then
+          while IFS='|' read -r p b s t e <&5; do
+            if [ "$p" = "$pkg" ] && [ "$b" = "$bits" ]; then cino=$(stat -c %i "$s" 2>/dev/null); fi
+          done 5< "$BASE/profiles.conf"
+        fi
+        if [ -n "$cino" ] && [ "$cino" = "$sino" ]; then
+          echo "peta ($bits-bit): inode $ino dev $dev -> AMBIGU (inode kustom = inode stok)"
+        elif [ -n "$cino" ] && [ "$ino" = "$cino" ]; then
+          echo "peta ($bits-bit): inode $ino dev $dev -> DRIVER KUSTOM"
+          verdict=KUSTOM
+        elif [ "$ino" = "$sino" ]; then
+          echo "peta ($bits-bit): inode $ino dev $dev -> driver bawaan"
+          [ "$verdict" = "KUSTOM" ] || verdict=BAWAAN
+        fi
+      done
+    done 4< "$tmp"
+    rm -f "$tmp"
+  done
+  echo "VERDICT=$verdict"
+}
+
 case "$1" in
   status)
     echo "### service"
     if wp=$(watcher_pid); then echo "watcher=berjalan (pid $wp)"; else echo "watcher=berhenti"; fi
     if [ -f "$BASE/safe_mode" ]; then echo "mode_aman=aktif"; else echo "mode_aman=nonaktif"; fi
+    echo "metode=$(cat "$BASE/method" 2>/dev/null)"
     if [ -f "$MOD/module.prop" ]; then echo "modul=terpasang"; else echo "modul=belum ada"; fi
     [ -f "$MOD/disable" ] && echo "modul_disable=ya"
     echo "### profil_aktif"
@@ -39,8 +151,8 @@ case "$1" in
     stop_watcher
     : > "$BASE/profiles.conf" 2>/dev/null
     [ -d "$MOD" ] && touch "$MOD/disable"
-    rm -rf "$BASE/drivers" 2>/dev/null
-    rm -f "$BASE/state"/* "$BASE/disabled"/* 2>/dev/null
+    rm -rf "$BASE/drivers" "$BASE/ovl" 2>/dev/null
+    rm -rf "$BASE/state"/* "$BASE/disabled"/* 2>/dev/null
     echo "dipulihkan: watcher berhenti, profil & salinan driver dihapus, modul dinonaktifkan."
     echo "Backup driver asli tetap ada di $BASE/backup. /vendor tidak pernah diubah."
     echo "Game yang sedang berjalan tetap memakai driver kustom sampai ditutup."
@@ -54,6 +166,13 @@ case "$1" in
   safe_off)
     rm -f "$BASE/safe_mode"
     echo "mode aman dimatikan; tekan Terapkan untuk menjalankan ulang"
+    ;;
+  diag)
+    mkdir -p "$BASE"
+    do_diag
+    ;;
+  verify)
+    do_verify "$2"
     ;;
   *)
     echo "perintah tidak dikenal: $1"
