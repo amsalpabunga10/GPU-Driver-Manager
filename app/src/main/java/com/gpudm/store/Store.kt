@@ -25,7 +25,13 @@ data class DriverPkg(val id: String, val name: String, val desc: String, val fil
             .joinToString(" + ") { "${it.bits}-bit ${it.version ?: "?"}" }
 }
 
-data class Profile(val pkg: String, val label: String, val driverId: String?, val enabled: Boolean)
+data class Profile(
+    val pkg: String,
+    val label: String,
+    val driverId: String?,
+    val enabled: Boolean,
+    val forceVulkan: Boolean = false
+)
 
 /** Penyimpanan JSON sederhana di filesDir aplikasi. */
 object Store {
@@ -102,7 +108,8 @@ object Store {
                 val o = a.getJSONObject(i)
                 Profile(
                     o.getString("pkg"), o.optString("label", o.getString("pkg")),
-                    o.optString("driverId", "").ifEmpty { null }, o.optBoolean("enabled", true)
+                    o.optString("driverId", "").ifEmpty { null }, o.optBoolean("enabled", true),
+                    o.optBoolean("forceVulkan", false)
                 )
             } catch (e: Exception) { null }
         }
@@ -113,7 +120,8 @@ object Store {
         val a = JSONArray()
         for (p in list) {
             a.put(JSONObject().put("pkg", p.pkg).put("label", p.label)
-                .put("driverId", p.driverId ?: "").put("enabled", p.enabled))
+                .put("driverId", p.driverId ?: "").put("enabled", p.enabled)
+                .put("forceVulkan", p.forceVulkan))
         }
         writeArr(File(ctx.filesDir, "vortex_profiles.json"), a)
     }

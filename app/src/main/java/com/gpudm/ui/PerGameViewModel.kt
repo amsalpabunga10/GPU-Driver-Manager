@@ -58,6 +58,15 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
     val bootModule: StateFlow<Boolean> = _bootModule.asStateFlow()
     private val _verdicts = MutableStateFlow<Map<String, String>>(emptyMap())
     val verdicts: StateFlow<Map<String, String>> = _verdicts.asStateFlow()
+    private val _verifyText = MutableStateFlow("")
+    val verifyText: StateFlow<String> = _verifyText.asStateFlow()
+    private val _caps = MutableStateFlow<Map<String, String>>(emptyMap())
+    val caps: StateFlow<Map<String, String>> = _caps.asStateFlow()
+    private val _diag = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val diag: StateFlow<Map<String, Boolean>> = _diag.asStateFlow()
+    private val _livePkg = MutableStateFlow<String?>(null)
+    val livePkg: StateFlow<String?> = _livePkg.asStateFlow()
+    private var liveJob: kotlinx.coroutines.Job? = null
 
     // ---------- profil ----------
     fun loadApps() {
@@ -85,6 +94,9 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setEnabled(pkg: String, on: Boolean) =
         saveProfiles(_profiles.value.map { if (it.pkg == pkg) it.copy(enabled = on) else it })
+
+    fun setForceVulkan(pkg: String, on: Boolean) =
+        saveProfiles(_profiles.value.map { if (it.pkg == pkg) it.copy(forceVulkan = on) else it })
 
     fun setMethod(m: String) {
         Store.setMethod(ctx, m)
@@ -233,6 +245,9 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
             val d = drvs.firstOrNull { it.id == p.driverId } ?: continue
             for (f in d.files) sb.appendLine("P|${p.pkg}|${f.bits}|${d.id}|${f.kind}")
         }
+        for (p in _profiles.value.filter { it.enabled && it.forceVulkan && pkgRe.matches(it.pkg) }) {
+            sb.appendLine("A|${p.pkg}")
+        }
         File(stage, "manifest").writeText(sb.toString())
         val note = if (profs.isEmpty()) "CATATAN: belum ada profil yang memilih driver kustom (semua masih Stok).\n" else ""
         val r = RootShell.exec(
@@ -255,23 +270,80 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
                 "sh \"\$STAGE/vortex_ctl.sh\" diag",
             root = true, timeoutSec = 120
         )
-        _status.value = r.out.lines().filter { !it.startsWith("###") }.joinToString("\n")
-            .ifBlank { "tidak ada keluaran (root ditolak?) ${r.err}" }
+        val lines = r.out.lines().filter { !it.startsWith("###") }
+        _status.value = lines.joinToString("\n").ifBlank { "tidak ada keluaran (root ditolak?) ${r.err}" }
+        fun ok(key: String) = lines.any { it.startsWith("[OK]") && it.contains(key) }
+        _diag.value = mapOf(
+            "overlay" to ok("OVERLAY per proses"), "bind" to ok("BIND per proses"),
+            "isolasi" to ok("terisolasi"), "chcon" to ok("chcon berhasil"), "nsenter" to ok("nsenter:")
+        )
+    }
+
+    /** Verifikasi backup stok terhadap file sistem saat ini. */
+    fun verifyBackup() = work("Memeriksa backup driver stok...") {
+        val stage = stageScripts()
+        val r = RootShell.exec("STAGE='${stage.absolutePath}'; sh \"\$STAGE/vortex_ctl.sh\" verify_backup", root = true, timeoutSec = 120)
+        _status.value = r.out.lines().filter { !it.startsWith("###") }.joinToString("\n").ifBlank { "tidak ada keluaran: ${r.err}" }
+    }
+
+    /** Pantau langsung status game terpilih (verifikasi + log tiap ~2 detik). */
+    fun setLive(pkg: String?) {
+        liveJob?.cancel()
+        _livePkg.value = pkg
+        if (pkg == null || !pkgRe.matches(pkg)) return
+        liveJob = viewModelScope.launch(Dispatchers.IO) {
+            while (true) {
+                verifyNow(pkg)
+                readStatus()
+                delay(2000)
+            }
+        }
+    }
+
+    private fun verifyNow(pkg: String) {
+        val stage = stageScripts()
+        val r = RootShell.exec(
+            "STAGE='${stage.absolutePath}'; sh \"\$STAGE/vortex_ctl.sh\" verify '$pkg'",
+            root = true, timeoutSec = 60
+        )
+        val v = r.out.lines().firstOrNull { it.startsWith("VERDICT=") }?.removePrefix("VERDICT=")?.trim() ?: "ERR"
+        _verdicts.value = _verdicts.value + (pkg to v)
+        _verifyText.value = r.out.ifBlank { r.err }
+    }
+
+    /** Laporan lengkap untuk ditempel ke pengembang/pendukung. */
+    fun fullReport(): String = buildString {
+        appendLine("== STATUS LAYANAN ==")
+        appendLine(_service.value)
+        appendLine()
+        appendLine("== KAPABILITAS ==")
+        _caps.value.forEach { (k, v) -> appendLine("$k=$v") }
+        appendLine()
+        appendLine("== DIAGNOSA ==")
+        _diag.value.forEach { (k, v) -> appendLine("$k=${if (v) "OK" else "GAGAL/belum diuji"}") }
+        appendLine()
+        appendLine("== PROFIL ==")
+        _profiles.value.forEach { pr ->
+            val d = _drivers.value.firstOrNull { it.id == pr.driverId }
+            appendLine("${pr.pkg} driver=${d?.name ?: "stok"} aktif=${pr.enabled} paksaVulkan=${pr.forceVulkan} hasil=${_verdicts.value[pr.pkg] ?: "-"}")
+        }
+        appendLine()
+        appendLine("== HASIL TERAKHIR ==")
+        appendLine(_status.value)
+        appendLine()
+        appendLine("== VERIFIKASI ==")
+        appendLine(_verifyText.value)
+        appendLine()
+        appendLine("== LOG WATCHER ==")
+        appendLine(_log.value)
     }
 
     /** Apakah game yang sedang berjalan memakai driver kustom atau bawaan? */
     fun verify(pkg: String) {
         if (!pkgRe.matches(pkg)) return
         viewModelScope.launch(Dispatchers.IO) {
-            val stage = stageScripts()
-            val r = RootShell.exec(
-                "STAGE='${stage.absolutePath}'; sh \"\$STAGE/vortex_ctl.sh\" verify '$pkg'",
-                root = true, timeoutSec = 60
-            )
-            val v = r.out.lines().firstOrNull { it.startsWith("VERDICT=") }?.removePrefix("VERDICT=")?.trim()
-                ?: "ERR"
-            _verdicts.value = _verdicts.value + (pkg to v)
-            _status.value = "Cek driver $pkg:\n" + r.out.ifBlank { r.err }
+            verifyNow(pkg)
+            _status.value = "Cek driver $pkg:\n" + _verifyText.value
         }
     }
 
@@ -299,6 +371,10 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
         _safeMode.value = s("service").contains("mode_aman=aktif")
         _autoDisabled.value = s("dinonaktifkan_otomatis").lines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
         _activePkgs.value = prof.lines().map { it.substringBefore('|').trim() }.filter { it.isNotEmpty() }.toSet()
+        _caps.value = s("caps").lines().mapNotNull { l ->
+            val i = l.indexOf('=')
+            if (i > 0) l.substring(0, i).trim() to l.substring(i + 1).trim() else null
+        }.toMap()
     }
 
     /** Hentikan paksa lalu buka game, supaya proses baru ketemu watcher sebelum memuat GPU. */
@@ -322,7 +398,7 @@ class PerGameViewModel(app: Application) : AndroidViewModel(app) {
             ctx.assets.open("scripts/$n").use { i -> File(dir, n).outputStream().use { o -> i.copyTo(o) } }
         }
         File(dir, "module.prop").writeText(
-            "id=vortex_gpu_driver\nname=Vortex GPU Driver\nversion=0.5.0\nversionCode=5\nauthor=Vortex\n" +
+            "id=vortex_gpu_driver\nname=Vortex GPU Driver\nversion=0.6.0\nversionCode=6\nauthor=Vortex\n" +
                 "description=Pemantau per-game: overlayfs/bind driver GPU kustom ke namespace proses game. Tidak mengubah /vendor.\n"
         )
         return dir

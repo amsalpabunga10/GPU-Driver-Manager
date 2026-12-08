@@ -114,11 +114,11 @@ mnt_overlay() { # pid src target
   o_bits=${2##*/}; o_bits=${o_bits%.so}
   o_layer="$BASE/ovl/$o_id/$o_bits"
   [ -f "$o_layer/$o_name" ] || { log "layer overlay tidak ada: $o_layer/$o_name"; return 1; }
-  $NS -t "$1" -m mount -t overlay overlay -o "lowerdir=$o_layer:$o_dir" "$o_dir" 2>>"$LOG"
+  $NS -t "$1" -m -- mount -t overlay overlay -o "lowerdir=$o_layer:$o_dir" "$o_dir" 2>>"$LOG"
 }
 
 mnt_bind() { # pid src target
-  $NS -t "$1" -m mount -o bind "$2" "$3" 2>>"$LOG"
+  $NS -t "$1" -m -- mount -o bind "$2" "$3" 2>>"$LOG"
 }
 
 bind_pid() { # pkg pid src target kind

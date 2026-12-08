@@ -28,12 +28,14 @@ backup_stock() {
   b="$BASE/backup/$(echo "$t" | tr '/' '_')"
   cur=$(sha256sum "$t" | cut -d' ' -f1)
   if [ -f "$b" ] && [ -f "$b.sha256" ] && [ "$(cat "$b.sha256")" = "$cur" ]; then
+    echo "$t" > "$b.path"
     say "backup sudah ada: $t"; return 0
   fi
   cp "$t" "$b" || { rm -f "$b"; die "gagal backup $t"; }
   got=$(sha256sum "$b" | cut -d' ' -f1)
   [ "$got" = "$cur" ] || { rm -f "$b"; die "backup tidak identik: $t"; }
   echo "$cur" > "$b.sha256"
+  echo "$t" > "$b.path"
   say "backup dibuat: $t"
 }
 backup_stock "$T64"
@@ -133,6 +135,38 @@ mv "$BASE/profiles.conf.new" "$BASE/profiles.conf"
 
 # Menerapkan ulang = pengguna sadar; reset penonaktifan otomatis & penghitung gagal
 rm -f "$BASE/disabled"/* "$BASE/state"/fail_* "$BASE/state"/active_* 2>/dev/null
+
+# 5b. Paksa Vulkan untuk game berbasis OpenGL ES lewat ANGLE (GLES -> Vulkan), per paket.
+angle_restore() {
+  [ -f "$BASE/angle_orig_pkgs" ] || return 0
+  op=$(cat "$BASE/angle_orig_pkgs" 2>/dev/null); ov=$(cat "$BASE/angle_orig_vals" 2>/dev/null)
+  if [ -z "$op" ] || [ "$op" = "null" ]; then
+    settings delete global angle_gl_driver_selection_pkgs >/dev/null 2>&1
+    settings delete global angle_gl_driver_selection_values >/dev/null 2>&1
+  else
+    settings put global angle_gl_driver_selection_pkgs "$op" >/dev/null 2>&1
+    settings put global angle_gl_driver_selection_values "$ov" >/dev/null 2>&1
+  fi
+  rm -f "$BASE/angle_orig_pkgs" "$BASE/angle_orig_vals"
+}
+apk=""; avl=""
+while IFS='|' read -r kind pkg <&3; do
+  [ "$kind" = "A" ] || continue
+  apk="${apk:+$apk,}$pkg"; avl="${avl:+$avl,}angle"
+done 3< "$STAGE/manifest"
+if [ -n "$apk" ]; then
+  if [ ! -f "$BASE/angle_orig_pkgs" ]; then
+    settings get global angle_gl_driver_selection_pkgs > "$BASE/angle_orig_pkgs" 2>/dev/null
+    settings get global angle_gl_driver_selection_values > "$BASE/angle_orig_vals" 2>/dev/null
+  fi
+  op=$(cat "$BASE/angle_orig_pkgs"); ov=$(cat "$BASE/angle_orig_vals")
+  [ "$op" = "null" ] && op=""; [ "$ov" = "null" ] && ov=""
+  settings put global angle_gl_driver_selection_pkgs "${op:+$op,}$apk"
+  settings put global angle_gl_driver_selection_values "${ov:+$ov,}$avl"
+  say "Paksa Vulkan (ANGLE) diset untuk: $apk (butuh ANGLE terpasang di sistem; cek di status 'angle=')"
+else
+  angle_restore
+fi
 
 # 6. Skrip watcher (selalu di /data/adb/vortex); modul boot HANYA bila diminta
 cp "$STAGE/vortex_watcher.sh" "$BASE/watcher.sh" || die "gagal menulis watcher.sh"

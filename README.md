@@ -1,4 +1,4 @@
-# Vortex GPU Driver (v0.5: driver Vulkan-saja seperti PanVK, pemilih driver)
+# Vortex GPU Manager (v0.6) by Novaa
 
 Fase 1 hanya membaca: deteksi root, GPU, driver, devfreq. Belum ada penulisan ke sistem.
 
@@ -27,3 +27,9 @@ Fase 1 hanya membaca: deteksi root, GPU, driver, devfreq. Belum ada penulisan ke
 - Ditimpa: semua `vulkan.*.so` di `/vendor/lib64/hw` (dan `lib/hw`) pada proses game saja, lewat overlayfs.
   EGL/GLES tetap memakai driver stok.
 - Modul boot sekarang opsional (default mati); tanpa itu tidak ada yang dipasang di /data/adb/modules.
+
+## v0.6: Vortex GPU Manager
+- Perbaikan utama: `nsenter` menelan opsi `-t` milik `mount`; sekarang memakai `nsenter ... -- mount ...`.
+- 3 halaman: Beranda (info, fitur aktif, Kernel Manager, tampilan, tentang), Driver Custom, Testing.
+- Kernel Manager generik via sysfs (CPU/GPU/memori/I-O/TCP); perubahan sementara, bisa dikembalikan.
+- Paksa Vulkan per game lewat ANGLE (butuh ANGLE terpasang di sistem).

@@ -55,16 +55,16 @@ do_diag() {
   echo stock > "$T/low/f"; echo custom > "$T/top/f"
 
   # --- overlay per proses (jalur produksi: nsenter ke proses app) ---
-  out=$($NS -t "$DIAG_PID" -m mount -t overlay overlay -o "lowerdir=$T/top:$T/low" "$T/low" 2>&1)
+  out=$($NS -t "$DIAG_PID" -m -- mount -t overlay overlay -o "lowerdir=$T/top:$T/low" "$T/low" 2>&1)
   seen=$(cat "/proc/$DIAG_PID/root$T/low/f" 2>/dev/null)
   if [ "$seen" = "custom" ]; then d_ok "OVERLAY per proses berfungsi (proses melihat file kustom)"; else d_no "OVERLAY per proses gagal: $out (terlihat: '$seen')"; fi
-  $NS -t "$DIAG_PID" -m umount -l "$T/low" 2>/dev/null
+  $NS -t "$DIAG_PID" -m -- umount -l "$T/low" 2>/dev/null
 
   # --- bind per proses ---
-  out=$($NS -t "$DIAG_PID" -m mount -o bind "$T/top/f" "$T/low/f" 2>&1)
+  out=$($NS -t "$DIAG_PID" -m -- mount -o bind "$T/top/f" "$T/low/f" 2>&1)
   seen=$(cat "/proc/$DIAG_PID/root$T/low/f" 2>/dev/null)
   if [ "$seen" = "custom" ]; then d_ok "BIND per proses berfungsi"; else d_no "BIND per proses gagal: $out (terlihat: '$seen')"; fi
-  $NS -t "$DIAG_PID" -m umount -l "$T/low/f" 2>/dev/null
+  $NS -t "$DIAG_PID" -m -- umount -l "$T/low/f" 2>/dev/null
 
   # --- isolasi: namespace global tidak boleh ikut berubah ---
   if [ "$(cat "$T/low/f")" = "stock" ]; then d_ok "namespace global tidak ikut berubah (terisolasi)"; else d_no "BOCOR: namespace global ikut berubah!"; umount -l "$T/low/f" 2>/dev/null; umount -l "$T/low" 2>/dev/null; fi
@@ -84,10 +84,49 @@ do_diag() {
   rm -rf "$T"
 }
 
+angle_restore() {
+  [ -f "$BASE/angle_orig_pkgs" ] || return 0
+  op=$(cat "$BASE/angle_orig_pkgs" 2>/dev/null); ov=$(cat "$BASE/angle_orig_vals" 2>/dev/null)
+  if [ -z "$op" ] || [ "$op" = "null" ]; then
+    settings delete global angle_gl_driver_selection_pkgs >/dev/null 2>&1
+    settings delete global angle_gl_driver_selection_values >/dev/null 2>&1
+  else
+    settings put global angle_gl_driver_selection_pkgs "$op" >/dev/null 2>&1
+    settings put global angle_gl_driver_selection_values "$ov" >/dev/null 2>&1
+  fi
+  rm -f "$BASE/angle_orig_pkgs" "$BASE/angle_orig_vals"
+  echo "pengaturan ANGLE dikembalikan"
+}
+
+detect_angle() {
+  for f in /system/lib64/libEGL_angle.so /system/lib64/libGLESv2_angle.so /vendor/lib64/egl/libEGL_angle.so \
+           /system/lib64/angle/libEGL_angle.so /apex/com.android.angle/lib64/libEGL_angle.so; do
+    [ -e "$f" ] && { echo "$f"; return 0; }
+  done
+  pm list packages 2>/dev/null | grep -i angle | head -n 1 | sed 's/^package://'
+}
+
+do_verify_backup() {
+  echo "### backup"
+  found=0
+  for pf in "$BASE"/backup/*.path; do
+    [ -f "$pf" ] || continue
+    found=1
+    orig=$(cat "$pf"); b=${pf%.path}
+    bs=$(sha256sum "$b" 2>/dev/null | cut -d' ' -f1)
+    rec=$(cat "$b.sha256" 2>/dev/null)
+    cs=$(sha256sum "$orig" 2>/dev/null | cut -d' ' -f1)
+    if [ -z "$bs" ] || [ "$bs" != "$rec" ]; then echo "[GAGAL] salinan backup rusak: $b"
+    elif [ "$cs" = "$bs" ]; then echo "[OK] $orig identik dengan backup"
+    else echo "[BEDA] $orig berbeda dari backup (OTA/ubah sistem?); backup tetap utuh"; fi
+  done
+  [ "$found" = "1" ] || echo "[INFO] belum ada backup; tekan Terapkan sekali untuk membuatnya"
+}
+
 rank() {
   case "$1" in
     BELUM_DIMUAT) echo 0;; VULKAN_BELUM_INIT) echo 1;; GLES_SAJA) echo 2;;
-    BAWAAN) echo 3;; TIDAK_DIKENAL) echo 4;; KUSTOM) echo 5;; *) echo 0;;
+    BAWAAN) echo 3;; MOUNT_GAGAL) echo 4;; TIDAK_DIKENAL) echo 4;; KUSTOM) echo 5;; *) echo 0;;
   esac
 }
 setv() { if [ "$(rank "$1")" -gt "$(rank "$verdict")" ]; then verdict=$1; fi; }
@@ -113,6 +152,12 @@ do_verify() {
     while IFS='|' read -r p b s t e k <&5; do
       [ "$p" = "$pkg" ] || continue
       tb=${t##*/}
+      tdir=${t%/*}
+      if ! grep -qE " ($tdir|$t) " "/proc/$pid/mountinfo" 2>/dev/null; then
+        echo "[$b-bit] TIDAK ADA mount driver kustom di namespace proses ini (mount gagal atau watcher belum menangkap proses); lihat log watcher"
+        setv MOUNT_GAGAL
+        continue
+      fi
       cino=$(stat -c %i "$s" 2>/dev/null)
       if [ "$k" = "vulkan" ]; then sino=$(stat -L -c %i "$t" 2>/dev/null); else sino=$(stat -c %i "$t" 2>/dev/null); fi
       line=$(grep -m1 "$tb" "$tmp" 2>/dev/null)
@@ -151,6 +196,11 @@ case "$1" in
     echo "metode=$(cat "$BASE/method" 2>/dev/null)"
     if [ -f "$MOD/module.prop" ]; then echo "modul=terpasang"; else echo "modul=belum ada"; fi
     [ -f "$MOD/disable" ] && echo "modul_disable=ya"
+    echo "### caps"
+    if grep -qw overlay /proc/filesystems; then echo "overlayfs=ya"; else echo "overlayfs=tidak"; fi
+    if find_ns; then echo "nsenter=$NS"; else echo "nsenter=tidak ada"; fi
+    ag=$(detect_angle); if [ -n "$ag" ]; then echo "angle=$ag"; else echo "angle=tidak ada"; fi
+    echo "vulkan_hal=$(ls /vendor/lib64/hw 2>/dev/null | grep '^vulkan\.' | head -n 1)"
     echo "### profil_aktif"
     cat "$BASE/profiles.conf" 2>/dev/null
     echo "### dinonaktifkan_otomatis"
@@ -168,6 +218,7 @@ case "$1" in
     [ -d "$MOD" ] && touch "$MOD/disable"
     rm -rf "$BASE/drivers" "$BASE/ovl" 2>/dev/null
     rm -rf "$BASE/state"/* "$BASE/disabled"/* 2>/dev/null
+    angle_restore
     echo "dipulihkan: watcher berhenti, profil & salinan driver dihapus, modul dinonaktifkan."
     echo "Backup driver asli tetap ada di $BASE/backup. /vendor tidak pernah diubah."
     echo "Game yang sedang berjalan tetap memakai driver kustom sampai ditutup."
@@ -188,6 +239,9 @@ case "$1" in
     ;;
   verify)
     do_verify "$2"
+    ;;
+  verify_backup)
+    do_verify_backup
     ;;
   *)
     echo "perintah tidak dikenal: $1"
